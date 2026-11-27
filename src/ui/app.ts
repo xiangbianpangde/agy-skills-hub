@@ -1,0 +1,955 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps/app-with-deps';
+import { z } from 'zod';
+import type {
+  HubSnapshot,
+  LangMode,
+  SkillDetail,
+  SkillItem,
+} from '../shared/types.js';
+
+type TabKey = 'skills' | 'presets' | 'plugins' | 'sources';
+type QuickFilter =
+  | 'all'
+  | 'enabled'
+  | 'disabled'
+  | 'opus'
+  | 'workflow'
+  | 'manual'
+  | 'issues'
+  | 'untranslated';
+
+interface UiState {
+  snapshot: HubSnapshot | null;
+  tab: TabKey;
+  sourceFilter: string;
+  quickFilter: QuickFilter;
+  categoryFilter: string;
+  query: string;
+  busy: boolean;
+  detail: SkillDetail | null;
+  detailLoading: boolean;
+  toast: { text: string; isError: boolean } | null;
+  canSendMessage: boolean;
+  syncResultMsg: string | null;
+}
+
+const uiState: UiState = {
+  snapshot: null,
+  tab: 'skills',
+  sourceFilter: 'all',
+  quickFilter: 'all',
+  categoryFilter: 'all',
+  query: '',
+  busy: false,
+  detail: null,
+  detailLoading: false,
+  toast: null,
+  canSendMessage: false,
+  syncResultMsg: null,
+};
+
+let toastTimer: number | undefined;
+
+const app = new App({ name: 'AGY Skills Hub', version: '1.0.0' }, {});
+
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(text: string, isError = false) {
+  uiState.toast = { text, isError };
+  render();
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    uiState.toast = null;
+    render();
+  }, 4200);
+}
+
+function applyThemeFromContext() {
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+}
+
+function ingestSnapshotPayload(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return;
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.skills) && Array.isArray(obj.sources)) {
+    uiState.snapshot = obj as unknown as HubSnapshot;
+    const init = obj.initialFilter as
+      | { source?: string | null; tab?: TabKey; query?: string }
+      | undefined;
+    if (init) {
+      if (init.tab) uiState.tab = init.tab;
+      if (init.source) uiState.sourceFilter = init.source;
+      if (init.query) uiState.query = init.query;
+    }
+    if (typeof obj.syncLogs !== 'undefined' && Array.isArray(obj.syncLogs)) {
+      uiState.syncResultMsg = obj.syncLogs.join(' | ');
+    }
+    render();
+  }
+}
+
+async function callServer(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown> | null> {
+  uiState.busy = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    if (res.isError) {
+      const msg =
+        (res.structuredContent as { error?: string } | undefined)?.error ||
+        (res.content as Array<{ text?: string }> | undefined)?.map((c) => c.text ?? '').join(' ') ||
+        '操作失败';
+      showToast(msg, true);
+      return null;
+    }
+    if (res.structuredContent) {
+      ingestSnapshotPayload(res.structuredContent);
+      return res.structuredContent as Record<string, unknown>;
+    }
+    return null;
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+    return null;
+  } finally {
+    uiState.busy = false;
+    render();
+  }
+}
+
+function getFilteredSkills(snap: HubSnapshot): SkillItem[] {
+  const q = uiState.query.trim().toLowerCase();
+  return snap.skills.filter((s) => {
+    if (uiState.sourceFilter !== 'all' && s.sourceId !== uiState.sourceFilter) return false;
+    if (uiState.categoryFilter !== 'all' && s.category !== uiState.categoryFilter) return false;
+
+    switch (uiState.quickFilter) {
+      case 'enabled':
+        if (!s.enabled) return false;
+        break;
+      case 'disabled':
+        if (s.enabled) return false;
+        break;
+      case 'opus':
+        if (!s.tags.includes('Opus推荐')) return false;
+        break;
+      case 'workflow':
+        if (!s.tags.includes('主工作流')) return false;
+        break;
+      case 'manual':
+        if (!s.manualOnly) return false;
+        break;
+      case 'issues':
+        if (
+          !s.brokenSymlink &&
+          !s.missingSkillMd &&
+          !s.builtinCollision &&
+          s.duplicateSources.length === 0 &&
+          s.missingDependencies.length === 0
+        ) {
+          return false;
+        }
+        break;
+      case 'untranslated':
+        if (s.isTranslated) return false;
+        break;
+    }
+
+    if (!q) return true;
+    const hay = [
+      s.dirName,
+      s.name,
+      s.zhTitle,
+      s.zhSummary,
+      s.zhScenario,
+      s.description,
+      s.category,
+      ...s.tags,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function renderSkillTitle(s: SkillItem, mode: LangMode): { primary: string; secondary: string } {
+  if (mode === 'en') {
+    return {
+      primary: s.name,
+      secondary: s.description || '(No description)',
+    };
+  }
+  if (mode === 'zh') {
+    return {
+      primary: s.zhTitle || s.name,
+      secondary: s.zhSummary || s.description || '（暂无中文摘要，可点击卡片补充）',
+    };
+  }
+  // bilingual
+  return {
+    primary: s.zhTitle ? `${s.zhTitle}` : s.name,
+    secondary: s.zhSummary || s.description || '（暂无说明）',
+  };
+}
+
+function renderHeader(snap: HubSnapshot): string {
+  const mode = snap.langMode;
+  return `
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-title">
+          <span>AGY Local Skills Hub</span>
+          <span class="badge opus">热生效 · 下一轮自动加载</span>
+        </div>
+        <div class="brand-sub">统一开关 ~/.gemini/config/skills、pstack（土豆姐 59 技能）、~/.codex/skills 与 ~/.agents/skills</div>
+      </div>
+      <div class="topbar-actions">
+        <div class="segmented" title="语言显示模式">
+          <button data-lang="bilingual" class="${mode === 'bilingual' ? 'active' : ''}">中英双语</button>
+          <button data-lang="zh" class="${mode === 'zh' ? 'active' : ''}">纯中文</button>
+          <button data-lang="en" class="${mode === 'en' ? 'active' : ''}">English</button>
+        </div>
+        <button class="btn" id="btn-sync-pstack" ${uiState.busy ? 'disabled' : ''}>↻ 同步 pstack</button>
+        <button class="btn" id="btn-refresh" ${uiState.busy ? 'disabled' : ''}>刷新</button>
+      </div>
+    </div>
+
+    <div class="stats-row">
+      <span class="stat-pill">已启用 <strong>${snap.stats.enabledSkills}</strong> / ${snap.stats.totalSkills}</span>
+      <span class="stat-pill">系统提示词估算 <strong>~${snap.stats.totalEstimatedTokens}</strong> tokens</span>
+      <span class="stat-pill">中文翻译 <strong>${snap.stats.translatedSkills}</strong> / ${snap.stats.totalSkills}</span>
+      ${snap.stats.errorCount > 0 ? `<span class="stat-pill danger">损坏 <strong>${snap.stats.errorCount}</strong></span>` : ''}
+      ${snap.stats.warningCount > 0 ? `<span class="stat-pill warn">提醒 <strong>${snap.stats.warningCount}</strong></span>` : ''}
+      ${uiState.syncResultMsg ? `<span class="stat-pill">${esc(uiState.syncResultMsg)}</span>` : ''}
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn ${uiState.tab === 'skills' ? 'active' : ''}" data-tab="skills">全部 Skills (${snap.stats.totalSkills})</button>
+      <button class="tab-btn ${uiState.tab === 'presets' ? 'active' : ''}" data-tab="presets">场景预设 (${snap.presets.length})</button>
+      <button class="tab-btn ${uiState.tab === 'plugins' ? 'active' : ''}" data-tab="plugins">插件管理 (${snap.plugins.length})</button>
+      <button class="tab-btn ${uiState.tab === 'sources' ? 'active' : ''}" data-tab="sources">来源与体检 (${snap.doctor.conflicts.length})</button>
+    </div>
+  `;
+}
+
+function renderSkillsTab(snap: HubSnapshot): string {
+  const filtered = getFilteredSkills(snap);
+  const categories = Array.from(new Set(snap.skills.map((s) => s.category))).sort();
+  const toggleableIds = filtered
+    .filter((s) => s.sourceId !== 'agy-cli-shared' && !s.brokenSymlink)
+    .map((s) => s.id);
+
+  const sourceChips = [
+    `<button class="chip ${uiState.sourceFilter === 'all' ? 'active' : ''}" data-source="all">全部来源 (${snap.stats.totalSkills})</button>`,
+    ...snap.sources.map(
+      (src) =>
+        `<button class="chip ${uiState.sourceFilter === src.id ? 'active' : ''}" data-source="${esc(src.id)}">${esc(src.zhLabel)} (${src.enabledCount}/${src.skillCount})</button>`
+    ),
+  ].join('');
+
+  const quickChips: Array<[QuickFilter, string]> = [
+    ['all', '全部'],
+    ['enabled', '已开启'],
+    ['disabled', '未开启'],
+    ['opus', 'Opus 推荐'],
+    ['workflow', 'pstack 主工作流'],
+    ['manual', '仅 /命令触发'],
+    ['issues', '冲突/异常'],
+    ['untranslated', `未翻译 (${snap.stats.untranslatedSkills})`],
+  ];
+
+  const cards = filtered
+    .map((s) => {
+      const { primary, secondary } = renderSkillTitle(s, snap.langMode);
+      const hasIssue =
+        s.brokenSymlink ||
+        s.missingSkillMd ||
+        Boolean(s.builtinCollision) ||
+        s.missingDependencies.length > 0;
+      const isCliShared = s.sourceId === 'agy-cli-shared';
+
+      return `
+        <div class="skill-card ${s.enabled ? 'enabled' : ''} ${hasIssue ? 'has-issue' : ''}">
+          <div class="skill-head">
+            <div class="skill-title-wrap" data-detail-id="${esc(s.id)}">
+              <div class="skill-zh-title">${esc(primary)}</div>
+              <div class="skill-id-line">
+                <span>/${esc(s.dirName)}</span>
+                <span>·</span>
+                <span>${esc(s.sourceLabel)}</span>
+              </div>
+            </div>
+            <label class="switch" title="${isCliShared ? '~/.gemini/skills 受 AGY CLI 固定读取' : '开启/关闭该 Skill'}">
+              <input type="checkbox" data-toggle-id="${esc(s.id)}" ${s.enabled ? 'checked' : ''} ${
+                uiState.busy || isCliShared ? 'disabled' : ''
+              } />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="badge-row">
+            <span class="badge">${esc(s.category)}</span>
+            ${s.tags.includes('Opus推荐') ? '<span class="badge opus">Opus推荐</span>' : ''}
+            ${s.manualOnly ? '<span class="badge">仅 /命令</span>' : ''}
+            ${s.hasScripts ? '<span class="badge">含脚本</span>' : ''}
+            ${s.brokenSymlink ? '<span class="badge danger">软链失效</span>' : ''}
+            ${s.builtinCollision ? `<span class="badge warn">${esc(s.builtinCollision)}</span>` : ''}
+            ${
+              s.duplicateSources.length > 0
+                ? `<span class="badge warn">同名副本: ${esc(s.duplicateSources.join(','))}</span>`
+                : ''
+            }
+          </div>
+
+          <div class="skill-desc" data-detail-id="${esc(s.id)}">${esc(secondary)}</div>
+          ${
+            snap.langMode === 'bilingual' && s.description && s.zhSummary
+              ? `<div class="skill-en-sub">${esc(s.description)}</div>`
+              : ''
+          }
+          ${
+            s.missingDependencies.length > 0
+              ? `<div class="banner warn" style="padding:5px 8px;font-size:11px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                   <span>缺少联动依赖：${esc(s.missingDependencies.join(', '))}</span>
+                   <button class="btn btn-sm" data-enable-deps="${esc(s.sourceId)}" data-deps="${esc(s.missingDependencies.join(','))}">一键补全</button>
+                 </div>`
+              : ''
+          }
+          ${s.enabledNote ? `<div class="muted" style="font-size:11px;">${esc(s.enabledNote)}</div>` : ''}
+
+          <div class="skill-foot">
+            <span>${s.enabled ? `约 ${s.estimatedTokens} tokens` : '未加载（0 tokens）'}</span>
+            <button class="btn btn-sm" data-detail-id="${esc(s.id)}">详情 / 编辑中文</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="controls-panel">
+      <div class="search-row">
+        <div class="search-wrap">
+          <input id="search-input" class="input" type="search" placeholder="搜索中文名、英文名、说明、标签（如: statechart / 验收 / wechat）..." value="${esc(uiState.query)}" />
+        </div>
+        <select id="category-select" class="select" style="width:auto;min-width:130px;">
+          <option value="all">全部分类</option>
+          ${categories
+            .map(
+              (c) =>
+                `<option value="${esc(c)}" ${uiState.categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`
+            )
+            .join('')}
+        </select>
+        ${
+          toggleableIds.length > 0 && toggleableIds.length <= 60
+            ? `<button class="btn" id="btn-batch-on" ${uiState.busy ? 'disabled' : ''}>当前列表全开 (${toggleableIds.length})</button>
+               <button class="btn" id="btn-batch-off" ${uiState.busy ? 'disabled' : ''}>当前列表全关</button>`
+            : ''
+        }
+        ${
+          uiState.canSendMessage && snap.stats.untranslatedSkills > 0
+            ? `<button class="btn btn-primary" id="btn-ai-translate" ${uiState.busy ? 'disabled' : ''}>让 AGY 批量翻译未翻译技能 (${snap.stats.untranslatedSkills})</button>`
+            : ''
+        }
+      </div>
+      <div class="chip-row">${sourceChips}</div>
+      <div class="chip-row">
+        ${quickChips
+          .map(
+            ([key, label]) =>
+              `<button class="chip ${uiState.quickFilter === key ? 'active' : ''}" data-quick="${key}">${esc(label)}</button>`
+          )
+          .join('')}
+      </div>
+    </div>
+
+    ${
+      filtered.length === 0
+        ? `<div class="panel-card" style="margin-top:12px;">没有匹配的 Skills，请调整搜索词或筛选条件。</div>`
+        : `<div class="skill-list">${cards}</div>`
+    }
+  `;
+}
+
+function renderPresetsTab(snap: HubSnapshot): string {
+  const cards = snap.presets
+    .map((p) => {
+      const extCount = Object.values(p.enableExternal).reduce((sum, arr) => sum + arr.length, 0);
+      const exCount = p.excludeAgyPersonal?.length ?? 0;
+      return `
+        <div class="panel-card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+            <div>
+              <h3 style="margin:0;">${esc(p.zhName)}</h3>
+              <div class="muted" style="font-size:11px;">${esc(p.name)}</div>
+            </div>
+            <span class="badge ${p.builtin ? 'opus' : ''}">${p.builtin ? '内置' : '自定义'}</span>
+          </div>
+          <div class="muted" style="font-size:12px;">${esc(p.description)}</div>
+          <div class="badge-row">
+            <span class="badge">挂载外部: ${extCount} 个</span>
+            ${
+              p.keepOnlyAgyPersonal
+                ? `<span class="badge">AGY 本地保留: ${p.keepOnlyAgyPersonal.length} 个</span>`
+                : `<span class="badge">屏蔽本地: ${exCount} 个</span>`
+            }
+          </div>
+          <div style="display:flex;gap:8px;margin-top:auto;">
+            <button class="btn btn-primary" data-apply-preset="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>应用该预设</button>
+            ${
+              !p.builtin
+                ? `<button class="btn btn-danger" data-del-preset="${esc(p.id)}" ${uiState.busy ? 'disabled' : ''}>删除</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="section-stack">
+      <div class="panel-card">
+        <h3>将当前已启用的 Skills 保存为新预设</h3>
+        <div class="inline-form">
+          <input id="preset-name" class="input" placeholder="预设名称（如：日常研发精简版）" />
+          <input id="preset-desc" class="input" placeholder="可选备注说明" />
+          <button class="btn btn-primary" id="btn-save-preset" ${uiState.busy ? 'disabled' : ''}>保存当前组合</button>
+        </div>
+      </div>
+      <div class="grid-2">${cards}</div>
+    </div>
+  `;
+}
+
+function renderPluginsTab(snap: HubSnapshot): string {
+  const cards = snap.plugins
+    .map((p) => {
+      return `
+        <div class="panel-card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+            <div>
+              <h3 style="margin:0;">${esc(p.displayName || p.name)}</h3>
+              <div class="mono muted" style="font-size:11px;">dir: ${esc(p.dir)} · ${p.isBuiltin ? '内置' : '用户/市场'}</div>
+            </div>
+            <label class="switch" title="${p.canToggle ? '开启/关闭插件' : '不能在 Hub 内关闭自身'}">
+              <input type="checkbox" data-toggle-plugin="${esc(p.dir)}" ${!p.disabled ? 'checked' : ''} ${
+                uiState.busy || !p.canToggle ? 'disabled' : ''
+              } />
+              <span class="slider"></span>
+            </label>
+          </div>
+          ${p.description ? `<div class="muted" style="font-size:12px;">${esc(p.description)}</div>` : ''}
+          <div class="badge-row">
+            <span class="badge ${p.disabled ? '' : 'ok'}">${p.disabled ? '已关闭' : '已开启'}</span>
+            <span class="badge">内含 Skills: ${p.skills.length}</span>
+            ${p.mcpServers.length > 0 ? `<span class="badge">MCP: ${esc(p.mcpServers.join(', '))}</span>` : ''}
+          </div>
+          ${
+            p.skills.length > 0
+              ? `<div class="muted mono" style="font-size:11px;">${esc(p.skills.join(', '))}</div>`
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="section-stack">
+      <div class="banner info">插件开关直接调用官方 <code>agy plugin enable / disable</code> 命令，立即热生效且不直接篡改 config.json。</div>
+      <div class="grid-2">${cards}</div>
+    </div>
+  `;
+}
+
+function renderSourcesTab(snap: HubSnapshot): string {
+  const sourceCards = snap.sources
+    .map((src) => {
+      return `
+        <div class="panel-card" style="display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong>${esc(src.zhLabel)}</strong>
+            <span class="badge ${src.exists ? 'ok' : 'danger'}">${src.exists ? `${src.enabledCount}/${src.skillCount} 启用` : '目录不存在'}</span>
+          </div>
+          <div class="mono muted" style="font-size:11px;word-break:break-all;">${esc(src.path)}</div>
+          ${src.description ? `<div class="muted" style="font-size:12px;">${esc(src.description)}</div>` : ''}
+          ${
+            src.gitCommit
+              ? `<div class="muted mono" style="font-size:11px;">Git: ${esc(src.gitCommit)} (${esc(src.gitDate || '')})</div>`
+              : ''
+          }
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            ${
+              src.kind === 'git'
+                ? `<button class="btn btn-sm" data-sync-source="${esc(src.id)}" ${uiState.busy ? 'disabled' : ''}>↻ 拉取更新</button>`
+                : ''
+            }
+            ${
+              !src.builtin
+                ? `<button class="btn btn-sm btn-danger" data-remove-source="${esc(src.id)}" ${uiState.busy ? 'disabled' : ''}>移除来源</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const conflictItems =
+    snap.doctor.conflicts.length === 0
+      ? `<div class="banner ok">✅ 未检测到损坏的软链接、内置命令冲突或缺失依赖。</div>`
+      : snap.doctor.conflicts
+          .map((c) => {
+            const cls = c.severity === 'error' ? 'danger' : c.severity === 'warning' ? 'warn' : 'info';
+            return `<div class="banner ${cls}"><strong>${esc(c.title)}</strong><br />${esc(c.detail)}</div>`;
+          })
+          .join('');
+
+  return `
+    <div class="section-stack">
+      <div class="banner info">
+        <strong>为什么之前在 AGY 中看到了 Codex 的技能？</strong><br />
+        ${esc(snap.doctor.codexExplanation)}
+      </div>
+      <div class="banner ok">
+        <strong>无损热生效说明：</strong>${esc(snap.doctor.hotReloadNote)}
+      </div>
+
+      <div class="panel-card">
+        <h3>接入新的技能目录或 GitHub 仓库</h3>
+        <div class="form-grid">
+          <div class="inline-form">
+            <input id="src-local-label" class="input" placeholder="本地来源别名（如：团队规范库）" style="max-width:200px;" />
+            <input id="src-local-path" class="input" placeholder="本地目录绝对路径（如：~/Projects/my-skills）" />
+            <button class="btn btn-primary" id="btn-add-local" ${uiState.busy ? 'disabled' : ''}>添加本地目录</button>
+          </div>
+          <div class="inline-form">
+            <input id="src-git-label" class="input" placeholder="仓库别名（可选）" style="max-width:160px;" />
+            <input id="src-git-url" class="input" placeholder="GitHub 仓库（如：owner/repo 或 https://...）" />
+            <input id="src-git-subdir" class="input" value="skills" placeholder="子目录（默认 skills）" style="max-width:140px;" />
+            <button class="btn btn-primary" id="btn-add-git" ${uiState.busy ? 'disabled' : ''}>克隆并接入</button>
+          </div>
+        </div>
+      </div>
+
+      <h3 style="margin:4px 0 0;">已接入来源 (${snap.sources.length})</h3>
+      <div class="grid-2">${sourceCards}</div>
+
+      <h3 style="margin:4px 0 0;">体检诊断 (${snap.doctor.conflicts.length})</h3>
+      ${conflictItems}
+    </div>
+  `;
+}
+
+function renderDrawer(): string {
+  if (!uiState.detail && !uiState.detailLoading) return '';
+  if (uiState.detailLoading) {
+    return `
+      <div class="drawer-backdrop" id="drawer-backdrop">
+        <div class="drawer"><div class="loading-state">正在读取 Skill 详情...</div></div>
+      </div>
+    `;
+  }
+  const d = uiState.detail!;
+  return `
+    <div class="drawer-backdrop" id="drawer-backdrop">
+      <div class="drawer">
+        <div class="drawer-head">
+          <div>
+            <div style="font-size:15px;font-weight:650;">${esc(d.zhTitle || d.name)}</div>
+            <div class="mono muted" style="font-size:11.5px;">${esc(d.id)} · ${esc(d.category)}</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sm" id="btn-open-aux-file" data-path="${esc(d.skillMdPath)}">在侧栏打开 SKILL.md</button>
+            <button class="btn btn-sm" id="btn-close-drawer">关闭</button>
+          </div>
+        </div>
+
+        <div class="badge-row">
+          <span class="badge ${d.enabled ? 'ok' : ''}">${d.enabled ? '已启用' : '未启用'}</span>
+          ${d.manualOnly ? '<span class="badge">disable-model-invocation: true（仅 /命令）</span>' : ''}
+          ${d.isSymlink ? `<span class="badge warn">软链接 → ${esc(d.symlinkTarget)}</span>` : ''}
+          ${d.builtinCollision ? `<span class="badge warn">${esc(d.builtinCollision)}</span>` : ''}
+        </div>
+
+        ${d.zhScenario ? `<div class="banner info"><strong>适用场景：</strong>${esc(d.zhScenario)}</div>` : ''}
+
+        <div class="panel-card">
+          <h3>自定义中文翻译与备忘</h3>
+          <div class="form-grid">
+            <label>中文标题</label>
+            <input id="edit-zh-title" class="input" value="${esc(d.zhTitle)}" placeholder="输入中文标题" />
+            <label>中文摘要</label>
+            <textarea id="edit-zh-summary" class="textarea" rows="2" placeholder="输入简明中文说明">${esc(d.zhSummary)}</textarea>
+            <label>使用场景 / 个人备注</label>
+            <input id="edit-zh-scenario" class="input" value="${esc(d.zhScenario)}" placeholder="什么时候用这个 Skill" />
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input id="edit-zh-category" class="input" value="${esc(d.category)}" placeholder="分类" style="max-width:180px;" />
+              <button class="btn btn-primary" id="btn-save-zh" data-id="${esc(d.id)}" ${uiState.busy ? 'disabled' : ''}>保存翻译</button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="muted" style="font-size:11.5px;margin-bottom:4px;">路径：<span class="mono">${esc(d.skillMdPath)}</span></div>
+          ${
+            d.fileTree.length > 0
+              ? `<div class="muted mono" style="font-size:11px;margin-bottom:6px;">目录结构：${esc(d.fileTree.join(' | '))}</div>`
+              : ''
+          }
+          <div class="code-box">${esc(d.content || '(空文件或无法读取)')}</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function render() {
+  const root = document.getElementById('app');
+  if (!root) return;
+  const snap = uiState.snapshot;
+  if (!snap) {
+    root.innerHTML = `<div class="loading-state">正在加载本地 Skills 状态...</div>`;
+    return;
+  }
+
+  let body = '';
+  switch (uiState.tab) {
+    case 'skills':
+      body = renderSkillsTab(snap);
+      break;
+    case 'presets':
+      body = renderPresetsTab(snap);
+      break;
+    case 'plugins':
+      body = renderPluginsTab(snap);
+      break;
+    case 'sources':
+      body = renderSourcesTab(snap);
+      break;
+  }
+
+  root.innerHTML = `
+    ${renderHeader(snap)}
+    ${body}
+    ${renderDrawer()}
+    ${uiState.toast ? `<div class="toast ${uiState.toast.isError ? 'error' : ''}">${esc(uiState.toast.text)}</div>` : ''}
+  `;
+
+  bindEvents(snap);
+}
+
+function bindEvents(snap: HubSnapshot) {
+  document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.tab = btn.dataset.tab as TabKey;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-lang]').forEach((btn) => {
+    btn.onclick = () => {
+      const mode = btn.dataset.lang as LangMode;
+      void callServer('hub_set_prefs', { langMode: mode });
+    };
+  });
+
+  const syncBtn = document.getElementById('btn-sync-pstack');
+  if (syncBtn) {
+    syncBtn.onclick = () => void callServer('hub_manage_source', { action: 'sync', sourceId: 'pstack' });
+  }
+
+  const refreshBtn = document.getElementById('btn-refresh');
+  if (refreshBtn) {
+    refreshBtn.onclick = () => void callServer('hub_get_state', {});
+  }
+
+  const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
+  if (searchInput) {
+    searchInput.oninput = () => {
+      const pos = searchInput.selectionStart ?? searchInput.value.length;
+      uiState.query = searchInput.value;
+      render();
+      const again = document.getElementById('search-input') as HTMLInputElement | null;
+      if (again) {
+        again.focus();
+        again.setSelectionRange(pos, pos);
+      }
+    };
+  }
+
+  const catSelect = document.getElementById('category-select') as HTMLSelectElement | null;
+  if (catSelect) {
+    catSelect.onchange = () => {
+      uiState.categoryFilter = catSelect.value;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-source]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.sourceFilter = btn.dataset.source || 'all';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-quick]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.quickFilter = (btn.dataset.quick as QuickFilter) || 'all';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLInputElement>('[data-toggle-id]').forEach((input) => {
+    input.onchange = () => {
+      const id = input.dataset.toggleId!;
+      const enabled = input.checked;
+      void callServer('hub_toggle_skill', { id, enabled });
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-detail-id]').forEach((el) => {
+    el.onclick = async () => {
+      const id = el.dataset.detailId!;
+      uiState.detailLoading = true;
+      render();
+      const res = await callServer('hub_get_skill_detail', { id });
+      uiState.detailLoading = false;
+      if (res && typeof res.content === 'string') {
+        uiState.detail = res as unknown as SkillDetail;
+      }
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-enable-deps]').forEach((btn) => {
+    btn.onclick = () => {
+      const sourceId = btn.dataset.enableDeps!;
+      const deps = (btn.dataset.deps || '').split(',').filter(Boolean);
+      const ids = deps.map((d) => `${sourceId}:${d}`);
+      void callServer('hub_batch_toggle', { ids, enabled: true });
+    };
+  });
+
+  const batchOn = document.getElementById('btn-batch-on');
+  if (batchOn) {
+    batchOn.onclick = () => {
+      const ids = getFilteredSkills(snap)
+        .filter((s) => s.sourceId !== 'agy-cli-shared' && !s.brokenSymlink)
+        .map((s) => s.id);
+      void callServer('hub_batch_toggle', { ids, enabled: true });
+    };
+  }
+
+  const batchOff = document.getElementById('btn-batch-off');
+  if (batchOff) {
+    batchOff.onclick = () => {
+      const ids = getFilteredSkills(snap)
+        .filter((s) => s.sourceId !== 'agy-cli-shared' && !s.brokenSymlink)
+        .map((s) => s.id);
+      void callServer('hub_batch_toggle', { ids, enabled: false });
+    };
+  }
+
+  const aiTransBtn = document.getElementById('btn-ai-translate');
+  if (aiTransBtn) {
+    aiTransBtn.onclick = async () => {
+      try {
+        await app.sendMessage({
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: '请调用 `skills_hub_manage`（action="summary"）查看未翻译的技能，然后用 `skills_hub_manage`（action="save_translations"）为它们补充简明中文标题、摘要和适用场景。',
+            },
+          ],
+        });
+        showToast('已向当前对话发送批量翻译请求');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-apply-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      const presetId = btn.dataset.applyPreset!;
+      void callServer('hub_apply_preset', { presetId }).then((r) => {
+        if (r) showToast('预设已切换，将在下一轮对话生效');
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-del-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      void callServer('hub_delete_preset', { presetId: btn.dataset.delPreset! });
+    };
+  });
+
+  const savePresetBtn = document.getElementById('btn-save-preset');
+  if (savePresetBtn) {
+    savePresetBtn.onclick = () => {
+      const name = (document.getElementById('preset-name') as HTMLInputElement)?.value || '';
+      const description = (document.getElementById('preset-desc') as HTMLInputElement)?.value || '';
+      void callServer('hub_save_preset', { name, description }).then((r) => {
+        if (r) showToast('自定义预设已保存');
+      });
+    };
+  }
+
+  document.querySelectorAll<HTMLInputElement>('[data-toggle-plugin]').forEach((input) => {
+    input.onchange = () => {
+      void callServer('hub_toggle_plugin', {
+        dir: input.dataset.togglePlugin!,
+        enabled: input.checked,
+      });
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-sync-source]').forEach((btn) => {
+    btn.onclick = () =>
+      void callServer('hub_manage_source', {
+        action: 'sync',
+        sourceId: btn.dataset.syncSource!,
+      });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-remove-source]').forEach((btn) => {
+    btn.onclick = () =>
+      void callServer('hub_manage_source', {
+        action: 'remove',
+        sourceId: btn.dataset.removeSource!,
+      });
+  });
+
+  const addLocalBtn = document.getElementById('btn-add-local');
+  if (addLocalBtn) {
+    addLocalBtn.onclick = () => {
+      const label = (document.getElementById('src-local-label') as HTMLInputElement)?.value || '';
+      const pathOrUrl = (document.getElementById('src-local-path') as HTMLInputElement)?.value || '';
+      void callServer('hub_manage_source', { action: 'add_local', label, pathOrUrl });
+    };
+  }
+
+  const addGitBtn = document.getElementById('btn-add-git');
+  if (addGitBtn) {
+    addGitBtn.onclick = () => {
+      const label = (document.getElementById('src-git-label') as HTMLInputElement)?.value || '';
+      const pathOrUrl = (document.getElementById('src-git-url') as HTMLInputElement)?.value || '';
+      const subdir = (document.getElementById('src-git-subdir') as HTMLInputElement)?.value || 'skills';
+      void callServer('hub_manage_source', { action: 'add_git', label, pathOrUrl, subdir });
+    };
+  }
+
+  const backdrop = document.getElementById('drawer-backdrop');
+  if (backdrop) {
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) {
+        uiState.detail = null;
+        render();
+      }
+    };
+  }
+
+  const closeDrawerBtn = document.getElementById('btn-close-drawer');
+  if (closeDrawerBtn) {
+    closeDrawerBtn.onclick = () => {
+      uiState.detail = null;
+      render();
+    };
+  }
+
+  const saveZhBtn = document.getElementById('btn-save-zh');
+  if (saveZhBtn) {
+    saveZhBtn.onclick = async () => {
+      const id = saveZhBtn.dataset.id!;
+      const zhTitle = (document.getElementById('edit-zh-title') as HTMLInputElement)?.value || '';
+      const zhSummary = (document.getElementById('edit-zh-summary') as HTMLTextAreaElement)?.value || '';
+      const zhScenario = (document.getElementById('edit-zh-scenario') as HTMLInputElement)?.value || '';
+      const category = (document.getElementById('edit-zh-category') as HTMLInputElement)?.value || '';
+      const res = await callServer('hub_save_translation', {
+        id,
+        zhTitle,
+        zhSummary,
+        zhScenario,
+        category,
+      });
+      if (res) {
+        if (uiState.detail) {
+          uiState.detail = { ...uiState.detail, zhTitle, zhSummary, zhScenario, category };
+        }
+        showToast('中文翻译已保存');
+      }
+    };
+  }
+
+  const openAuxBtn = document.getElementById('btn-open-aux-file');
+  if (openAuxBtn) {
+    openAuxBtn.onclick = async () => {
+      const filePath = openAuxBtn.dataset.path!;
+      try {
+        type AppRequestFn = <S extends z.ZodTypeAny>(
+          req: { method: string; params?: Record<string, unknown> },
+          schema: S
+        ) => Promise<z.infer<S>>;
+        const res = await (app as unknown as { request: AppRequestFn }).request(
+          {
+            method: 'com.google.antigravity/toggle-aux-pane',
+            params: { tabType: 'fileView', uri: `file://${encodeURI(filePath)}` },
+          },
+          z.object({ isError: z.boolean().optional() }).passthrough()
+        );
+        if (res?.isError) {
+          showToast('当前视图不支持在侧栏直接打开文件（如全局边栏视图）', true);
+        }
+      } catch {
+        showToast('当前宿主不支持在侧栏打开文件', true);
+      }
+    };
+  }
+}
+
+async function boot() {
+  // Register handlers BEFORE connect() per MCP App lifecycle rules
+  app.ontoolinput = () => {
+    render();
+  };
+  app.ontoolresult = (result) => {
+    ingestSnapshotPayload(result.structuredContent);
+  };
+  app.onhostcontextchanged = (ctx) => {
+    if (ctx.theme) applyDocumentTheme(ctx.theme);
+    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  };
+
+  await app.connect();
+  applyThemeFromContext();
+  uiState.canSendMessage = Boolean(app.getHostCapabilities()?.message);
+
+  // Fallback fetch when launched from global/aux_pane entrypoint if toolresult isn't delivered immediately
+  window.setTimeout(() => {
+    if (!uiState.snapshot && !uiState.busy) {
+      void callServer('hub_get_state', {});
+    }
+  }, 250);
+}
+
+boot().catch((err) => {
+  const root = document.getElementById('app');
+  if (root) {
+    root.innerHTML = `<div class="banner danger">Skills Hub 初始化失败: ${esc(err instanceof Error ? err.message : String(err))}</div>`;
+  }
+});

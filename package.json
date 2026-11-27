@@ -1,0 +1,29 @@
+{
+  "name": "agy-skills-hub",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xiangbianpangde/agy-skills-hub.git"
+  },
+  "homepage": "https://github.com/xiangbianpangde/agy-skills-hub",
+  "private": true,
+  "type": "module",
+  "description": "Local Skills Hub for Google Antigravity (AGY) with native MCP App UI, CLI, pstack integration, and Chinese translations.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "deploy": "node scripts/deploy.mjs",
+    "test": "node --test test/core.test.mjs test/mcp-e2e.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.3.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

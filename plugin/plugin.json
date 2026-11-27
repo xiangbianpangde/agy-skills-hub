@@ -1,0 +1,14 @@
+{
+  "name": "skills-hub",
+  "displayName": "Skills Hub",
+  "version": "1.0.0",
+  "homepage": "https://github.com/xiangbianpangde/agy-skills-hub",
+  "repository": "https://github.com/xiangbianpangde/agy-skills-hub",
+  "description": "AGY 本地 Skills Hub 管理面板：集中开关 AGY、pstack、Codex 与 .agents 技能，附中文翻译、场景预设与冲突体检。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Skills Hub 管理面板",
+    "查看当前启用的 Skills 列表和上下文 Token 占用",
+    "为 Skills Hub 里还没翻译的技能批量补充中文说明"
+  ]
+}
