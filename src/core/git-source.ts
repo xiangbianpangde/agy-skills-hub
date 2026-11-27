@@ -5,6 +5,9 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+const GIT_INFO_TTL_MS = 10 * 60_000;
+const gitInfoCache = new Map<string, { at: number; info: GitInfo }>();
+
 export interface GitInfo {
   commit?: string;
   date?: string;
@@ -32,6 +35,10 @@ export async function getGitInfo(repoDir: string | undefined): Promise<GitInfo> 
   if (!repoDir || !fs.existsSync(path.join(repoDir, '.git'))) {
     return {};
   }
+  const cached = gitInfoCache.get(repoDir);
+  if (cached && Date.now() - cached.at < GIT_INFO_TTL_MS) {
+    return cached.info;
+  }
   try {
     const { stdout: logOut } = await execFileAsync(
       'git',
@@ -50,13 +57,20 @@ export async function getGitInfo(repoDir: string | undefined): Promise<GitInfo> 
     } catch {
       // ignore missing remote
     }
-    return { commit: commit || undefined, date: date || undefined, remote: remote || undefined };
+    const info: GitInfo = {
+      commit: commit || undefined,
+      date: date || undefined,
+      remote: remote || undefined,
+    };
+    gitInfoCache.set(repoDir, { at: Date.now(), info });
+    return info;
   } catch {
     return {};
   }
 }
 
 export async function cloneGitRepo(repoUrl: string, targetDir: string): Promise<string> {
+  gitInfoCache.delete(targetDir);
   fs.mkdirSync(path.dirname(targetDir), { recursive: true });
   const { stdout, stderr } = await execFileAsync(
     'git',
@@ -67,6 +81,7 @@ export async function cloneGitRepo(repoUrl: string, targetDir: string): Promise<
 }
 
 export async function pullGitRepo(repoDir: string): Promise<string> {
+  gitInfoCache.delete(repoDir);
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
     throw new Error(`目录不是有效的 Git 仓库: ${repoDir}`);
   }

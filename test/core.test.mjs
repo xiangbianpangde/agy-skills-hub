@@ -11,7 +11,7 @@ const testBundleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-core-bun
 const bundleOut = path.join(testBundleDir, 'bundle.mjs');
 await esbuild.build({
   stdin: {
-    contents: `export { HubService } from ${JSON.stringify(path.join(root, 'src/core/hub.ts'))};\nexport { computeTokenBudget } from ${JSON.stringify(path.join(root, 'src/core/budget.ts'))};\nexport { resolveHubPaths } from ${JSON.stringify(path.join(root, 'src/core/paths.ts'))};\nexport { parseSkillFrontmatter } from ${JSON.stringify(path.join(root, 'src/shared/frontmatter.ts'))};`,
+    contents: `export { HubService } from ${JSON.stringify(path.join(root, 'src/core/hub.ts'))};\nexport { computeTokenBudget } from ${JSON.stringify(path.join(root, 'src/core/budget.ts'))};\nexport { listInstalledPlugins } from ${JSON.stringify(path.join(root, 'src/core/plugins.ts'))};\nexport { resolveHubPaths } from ${JSON.stringify(path.join(root, 'src/core/paths.ts'))};\nexport { parseSkillFrontmatter } from ${JSON.stringify(path.join(root, 'src/shared/frontmatter.ts'))};`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -21,7 +21,7 @@ await esbuild.build({
   format: 'esm',
   outfile: bundleOut,
 });
-const { HubService, computeTokenBudget, resolveHubPaths, parseSkillFrontmatter } = await import(pathToFileURL(bundleOut).href);
+const { HubService, computeTokenBudget, listInstalledPlugins, resolveHubPaths, parseSkillFrontmatter } = await import(pathToFileURL(bundleOut).href);
 test.after(() => fs.rmSync(testBundleDir, { recursive: true, force: true }));
 
 function writeSkill(dir, dirName, skillMdContent) {
@@ -290,6 +290,70 @@ test('computeTokenBudget computes rules, skills, agents, mcp across enabled plug
     assert.equal(budget.categories.agents.count, 1);
     assert.equal(budget.categories.mcp.count, 1);
     assert.equal(budget.categories.mcp.tokens, 100);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('listInstalledPlugins scans user + builtin plugins with JSONC and config.json overrides in <50ms', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-plugins-'));
+  try {
+    const agyConfigDir = path.join(tmp, 'gemini-config');
+    const pluginsDir = path.join(agyConfigDir, 'plugins');
+    const builtinPluginsDir = path.join(tmp, 'builtin-plugins');
+    const paths = resolveHubPaths({
+      homeDir: tmp,
+      agyConfigDir,
+      agyPluginsDir: pluginsDir,
+      agyBuiltinPluginsDir: builtinPluginsDir,
+    });
+
+    // User plugin with JSONC comments + trailing comma + disabled: true overridden by config.json
+    const userP = path.join(pluginsDir, 'my-plugin');
+    fs.mkdirSync(path.join(userP, 'skills', 's-one'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userP, 'plugin.json'),
+      `{
+        // comment with https://example.com URL inside string
+        "name": "my-plugin",
+        "homepage": "https://example.com/docs",
+        /* block comment */
+        "disabled": true,
+      }`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(userP, 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { srv: { command: 'node' } } }),
+      'utf8'
+    );
+
+    // Built-in plugin
+    const builtinP = path.join(builtinPluginsDir, 'swarm');
+    fs.mkdirSync(builtinP, { recursive: true });
+    fs.writeFileSync(path.join(builtinP, 'plugin.json'), '{"name":"swarm"}', 'utf8');
+
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyConfigDir, 'config.json'),
+      JSON.stringify({ plugins: { 'my-plugin': { enabled: true } } }),
+      'utf8'
+    );
+
+    const start = performance.now();
+    const list = await listInstalledPlugins(paths);
+    const elapsed = performance.now() - start;
+
+    assert.ok(elapsed < 50, `Expected <50ms, got ${elapsed.toFixed(1)}ms`);
+    const mine = list.find((p) => p.dir === 'my-plugin');
+    const swarm = list.find((p) => p.dir === 'swarm');
+    assert.ok(mine);
+    assert.equal(mine.disabled, false);
+    assert.equal(mine.isBuiltin, false);
+    assert.deepEqual(mine.skills, ['s-one']);
+    assert.deepEqual(mine.mcpServers, ['srv']);
+    assert.ok(swarm);
+    assert.equal(swarm.isBuiltin, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

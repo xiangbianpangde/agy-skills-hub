@@ -862,3 +862,14 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+.pending-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--bg-info);
+  color: var(--text-info);
+}
+

@@ -7,16 +7,85 @@ import type { HubPaths } from './paths.js';
 
 const execFileAsync = promisify(execFile);
 
-interface AgyCliPluginRow {
-  name?: string;
-  displayName?: string;
-  description?: string;
-  path?: string;
-  dir?: string;
-  disabled?: boolean;
-  enabled?: boolean;
-  skills?: Array<{ name?: string } | string>;
-  mcpServers?: Array<{ name?: string } | string>;
+/**
+ * Strip JSONC comments (outside string literals) and trailing commas before JSON.parse.
+ */
+function parseJsonc<T>(raw: string): T {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  // Strip trailing commas before } or ] (outside strings)
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let j = 0; j < out.length; j++) {
+    const ch = out[j];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k])) k++;
+      if (out[k] === '}' || out[k] === ']') {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+
+  return JSON.parse(cleaned) as T;
 }
 
 function listDirSkills(skillsDir: string): string[] {
@@ -32,59 +101,88 @@ function listDirSkills(skillsDir: string): string[] {
   }
 }
 
-function fallbackScanPlugins(paths: HubPaths): PluginSummary[] {
-  const results: PluginSummary[] = [];
-  let configPlugins: Record<string, { enabled?: boolean }> = {};
-  const configPath = path.join(paths.agyConfigDir, 'config.json');
+function findPluginManifestPath(pluginDir: string): string | null {
+  const candidates = [
+    path.join(pluginDir, 'plugin.json'),
+    path.join(pluginDir, '.antigravity-plugin', 'plugin.json'),
+    path.join(pluginDir, '.gemini-plugin', 'plugin.json'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function readPluginEnabledMap(agyConfigDir: string): Record<string, { enabled?: boolean }> {
+  const configPath = path.join(agyConfigDir, 'config.json');
   try {
-    if (fs.existsSync(configPath)) {
-      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-        plugins?: Record<string, { enabled?: boolean }>;
-      };
-      if (cfg.plugins && typeof cfg.plugins === 'object') {
-        configPlugins = cfg.plugins;
-      }
-    }
+    if (!fs.existsSync(configPath)) return {};
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      plugins?: Record<string, { enabled?: boolean }>;
+    };
+    return cfg.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {};
   } catch {
-    // ignore
+    return {};
+  }
+}
+
+function scanPluginRoot(
+  rootDir: string,
+  isBuiltin: boolean,
+  configPlugins: Record<string, { enabled?: boolean }>,
+  seenDirs: Set<string>,
+  out: PluginSummary[]
+): void {
+  if (!fs.existsSync(rootDir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return;
   }
 
-  if (!fs.existsSync(paths.agyPluginsDir)) return results;
-  for (const entry of fs.readdirSync(paths.agyPluginsDir, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (entry.name.startsWith('.')) continue;
-    const pluginDir = path.join(paths.agyPluginsDir, entry.name);
-    const manifestPath = path.join(pluginDir, 'plugin.json');
-    if (!fs.existsSync(manifestPath)) continue;
+    if (seenDirs.has(entry.name)) continue;
+
+    const pluginDir = path.join(rootDir, entry.name);
+    const manifestPath = findPluginManifestPath(pluginDir);
+    if (!manifestPath) continue;
+
     try {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      const manifest = parseJsonc<{
         name?: string;
         displayName?: string;
         description?: string;
         disabled?: boolean;
-      };
+      }>(fs.readFileSync(manifestPath, 'utf8'));
+
       const cfgEntry = configPlugins[entry.name];
       const disabled =
         typeof cfgEntry?.enabled === 'boolean' ? !cfgEntry.enabled : Boolean(manifest.disabled);
+
       const mcpConfigPath = path.join(pluginDir, 'mcp_config.json');
       let mcpServers: string[] = [];
       if (fs.existsSync(mcpConfigPath)) {
         try {
-          const mc = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as {
-            mcpServers?: Record<string, unknown>;
-          };
+          const mc = parseJsonc<{ mcpServers?: Record<string, unknown> }>(
+            fs.readFileSync(mcpConfigPath, 'utf8')
+          );
           mcpServers = Object.keys(mc.mcpServers ?? {});
         } catch {
-          // ignore
+          // ignore malformed mcp_config.json
         }
       }
-      results.push({
+
+      seenDirs.add(entry.name);
+      out.push({
         dir: entry.name,
         name: manifest.name || entry.name,
         displayName: manifest.displayName,
         description: manifest.description,
         disabled,
-        isBuiltin: false,
+        isBuiltin,
         skills: listDirSkills(path.join(pluginDir, 'skills')),
         mcpServers,
         canToggle: entry.name !== 'skills-hub',
@@ -93,75 +191,22 @@ function fallbackScanPlugins(paths: HubPaths): PluginSummary[] {
       // ignore invalid plugin.json
     }
   }
-  return results.sort((a, b) => a.dir.localeCompare(b.dir));
 }
 
-const pluginCache = new Map<string, { at: number; data: PluginSummary[] }>();
-const PLUGIN_CACHE_TTL_MS = 20_000;
+/**
+ * Fast read-only plugin discovery (<1ms): scans user plugins + built-in plugins
+ * and reads state from config.json without spawning the 2.6s agy CLI process.
+ */
+export async function listInstalledPlugins(paths: HubPaths): Promise<PluginSummary[]> {
+  const configPlugins = readPluginEnabledMap(paths.agyConfigDir);
+  const seenDirs = new Set<string>();
+  const results: PluginSummary[] = [];
 
-export async function listInstalledPlugins(
-  paths: HubPaths,
-  forceRefresh = false
-): Promise<PluginSummary[]> {
-  const cacheKey = `${paths.agyPluginsDir}::${paths.agyConfigDir}`;
-  const cached = pluginCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.at < PLUGIN_CACHE_TTL_MS) {
-    return cached.data;
-  }
+  // User/marketplace plugins take precedence over built-in plugins on collision
+  scanPluginRoot(paths.agyPluginsDir, false, configPlugins, seenDirs, results);
+  scanPluginRoot(paths.agyBuiltinPluginsDir, true, configPlugins, seenDirs, results);
 
-  let result: PluginSummary[] | null = null;
-  try {
-    const { stdout } = await execFileAsync('agy', ['plugin', 'list', '--json'], {
-      timeout: 8000,
-    });
-    const parsed = JSON.parse(stdout) as AgyCliPluginRow[] | { plugins?: AgyCliPluginRow[] };
-    const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.plugins) ? parsed.plugins : [];
-    if (rows.length > 0) {
-      result = rows
-        .map((row): PluginSummary => {
-          const dir =
-            row.dir ||
-            (row.path ? path.basename(row.path) : '') ||
-            row.name ||
-            'unknown';
-          const isBuiltin = Boolean(row.path && row.path.includes('/builtin/plugins/'));
-          const disabled =
-            typeof row.disabled === 'boolean'
-              ? row.disabled
-              : typeof row.enabled === 'boolean'
-                ? !row.enabled
-                : false;
-          const skills = Array.isArray(row.skills)
-            ? row.skills
-                .map((s) => (typeof s === 'string' ? s : s?.name ?? ''))
-                .filter(Boolean)
-            : [];
-          const mcpServers = Array.isArray(row.mcpServers)
-            ? row.mcpServers
-                .map((m) => (typeof m === 'string' ? m : m?.name ?? ''))
-                .filter(Boolean)
-            : [];
-          return {
-            dir,
-            name: row.name || dir,
-            displayName: row.displayName,
-            description: row.description,
-            disabled,
-            isBuiltin,
-            skills,
-            mcpServers,
-            canToggle: dir !== 'skills-hub',
-          };
-        })
-        .sort((a, b) => Number(a.disabled) - Number(b.disabled) || a.dir.localeCompare(b.dir));
-    }
-  } catch {
-    // Fallback to local filesystem scan when agy CLI isn't reachable (e.g. unit test).
-  }
-
-  const finalResult = result ?? fallbackScanPlugins(paths);
-  pluginCache.set(cacheKey, { at: Date.now(), data: finalResult });
-  return finalResult;
+  return results.sort((a, b) => Number(a.disabled) - Number(b.disabled) || a.dir.localeCompare(b.dir));
 }
 
 export async function toggleAgyPlugin(dir: string, enabled: boolean): Promise<void> {
@@ -169,6 +214,5 @@ export async function toggleAgyPlugin(dir: string, enabled: boolean): Promise<vo
     throw new Error('不能在 Skills Hub 内关闭 skills-hub 自身（请使用 AGY 插件页操作）。');
   }
   const subcommand = enabled ? 'enable' : 'disable';
-  await execFileAsync('agy', ['plugin', subcommand, dir], { timeout: 10000 });
-  pluginCache.clear();
+  await execFileAsync('agy', ['plugin', subcommand, dir], { timeout: 15000 });
 }

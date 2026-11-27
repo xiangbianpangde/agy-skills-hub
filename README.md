@@ -21,8 +21,10 @@ A native **MCP App UI plugin + CLI** for **Google Antigravity (AGY)** to toggle,
 - **Presets & Diagnostics | 场景预设与冲突体检**
   - 5 built-in presets (`opus-pstack`, `pstack-workflow`, `minimal-coding`, `office-ppt`, `agy-default-clean`) plus custom saved presets.
   - Automatically detects cross-source duplicates, built-in slash command collisions (e.g. `pstack:swarm` vs AGY `/swarm`), missing companion dependencies (e.g. `ketchup` → `bro`), broken symlinks, and estimates system-prompt token footprint.
+- **Token Budget & Breakdown Card | 「技能与自定义」Token 预算面板**
+  - Visualizes `项目规则` (`20,000` tokens) and `其他自定义项` (`20,000` tokens stacked across `技能列表` + `子代理` + `MCP 工具`) in real time, with expandable per-item breakdowns and one-click disable.
 - **Plugin Lifecycle View | 插件启停管理**
-  - Lists installed AGY plugins and toggles them cleanly via `agy plugin enable / disable`.
+  - Lists installed AGY plugins via fast read-only local discovery and toggles them cleanly via `agy plugin enable / disable`.
 
 ---
 
@@ -69,6 +71,7 @@ You can also clone any other GitHub skill repo directly inside the **来源与�
 
 ```bash
 skills-hub doctor                     # Audit duplicates, broken symlinks, and token usage
+skills-hub budget                     # Show 20k token budget breakdown (rules, skills, agents, mcp)
 skills-hub list --source pstack       # List pstack skills with Chinese summaries
 skills-hub preset apply opus-pstack   # Enable Opus-recommended pstack core suite (9 skills)
 skills-hub on pstack:reframe          # Enable a single skill

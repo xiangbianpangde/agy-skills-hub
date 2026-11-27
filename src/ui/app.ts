@@ -3,7 +3,6 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
-import { z } from 'zod';
 import type {
   BudgetCategoryKey,
   HubSnapshot,
@@ -31,6 +30,8 @@ interface UiState {
   categoryFilter: string;
   query: string;
   busy: boolean;
+  pendingSkills: Set<string>;
+  pendingPlugins: Set<string>;
   detail: SkillDetail | null;
   detailLoading: boolean;
   toast: { text: string; isError: boolean } | null;
@@ -48,6 +49,8 @@ const uiState: UiState = {
   categoryFilter: 'all',
   query: '',
   busy: false,
+  pendingSkills: new Set<string>(),
+  pendingPlugins: new Set<string>(),
   detail: null,
   detailLoading: false,
   toast: null,
@@ -111,9 +114,16 @@ function ingestSnapshotPayload(raw: unknown) {
   }
 }
 
-async function callServer(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown> | null> {
-  uiState.busy = true;
-  render();
+async function callServer(
+  name: string,
+  args: Record<string, unknown> = {},
+  options: { lockGlobal?: boolean } = {}
+): Promise<Record<string, unknown> | null> {
+  const lockGlobal = options.lockGlobal !== false;
+  if (lockGlobal) {
+    uiState.busy = true;
+    render();
+  }
   try {
     const res = await app.callServerTool({ name, arguments: args });
     if (res.isError) {
@@ -133,9 +143,49 @@ async function callServer(name: string, args: Record<string, unknown> = {}): Pro
     showToast(err instanceof Error ? err.message : String(err), true);
     return null;
   } finally {
-    uiState.busy = false;
+    if (lockGlobal) {
+      uiState.busy = false;
+    }
     render();
   }
+}
+
+async function toggleSkillOptimistic(id: string, enabled: boolean) {
+  const snap = uiState.snapshot;
+  const target = snap?.skills.find((s) => s.id === id);
+  const prevEnabled = target?.enabled;
+
+  if (target) {
+    target.enabled = enabled;
+  }
+  uiState.pendingSkills.add(id);
+  render();
+
+  const res = await callServer('hub_toggle_skill', { id, enabled }, { lockGlobal: false });
+  uiState.pendingSkills.delete(id);
+  if (!res && target && typeof prevEnabled === 'boolean') {
+    target.enabled = prevEnabled;
+  }
+  render();
+}
+
+async function togglePluginOptimistic(dir: string, enabled: boolean) {
+  const snap = uiState.snapshot;
+  const target = snap?.plugins.find((p) => p.dir === dir);
+  const prevDisabled = target?.disabled;
+
+  if (target) {
+    target.disabled = !enabled;
+  }
+  uiState.pendingPlugins.add(dir);
+  render();
+
+  const res = await callServer('hub_toggle_plugin', { dir, enabled }, { lockGlobal: false });
+  uiState.pendingPlugins.delete(dir);
+  if (!res && target && typeof prevDisabled === 'boolean') {
+    target.disabled = prevDisabled;
+  }
+  render();
 }
 
 function getFilteredSkills(snap: HubSnapshot): SkillItem[] {
@@ -252,9 +302,9 @@ function renderBudgetCard(snap: HubSnapshot): string {
                       <span>${item.tokens.toLocaleString()} tokens (${item.percent}%)</span>
                       ${
                         item.toggleSkillId
-                          ? `<button class="btn btn-sm" data-budget-disable-skill="${esc(item.toggleSkillId)}" ${uiState.busy ? 'disabled' : ''}>关闭</button>`
+                          ? `<button class="btn btn-sm" data-budget-disable-skill="${esc(item.toggleSkillId)}" ${uiState.busy || uiState.pendingSkills.has(item.toggleSkillId) ? 'disabled' : ''}>关闭</button>`
                           : item.togglePluginDir
-                            ? `<button class="btn btn-sm" data-budget-disable-plugin="${esc(item.togglePluginDir)}" ${uiState.busy ? 'disabled' : ''}>停用插件</button>`
+                            ? `<button class="btn btn-sm" data-budget-disable-plugin="${esc(item.togglePluginDir)}" ${uiState.busy || uiState.pendingPlugins.has(item.togglePluginDir) ? 'disabled' : ''}>${uiState.pendingPlugins.has(item.togglePluginDir) ? '停用中...' : '停用插件'}</button>`
                             : ''
                       }
                     </div>
@@ -427,7 +477,7 @@ function renderSkillsTab(snap: HubSnapshot): string {
             </div>
             <label class="switch" title="${isCliShared ? '~/.gemini/skills 受 AGY CLI 固定读取' : '开启/关闭该 Skill'}">
               <input type="checkbox" data-toggle-id="${esc(s.id)}" ${s.enabled ? 'checked' : ''} ${
-                uiState.busy || isCliShared ? 'disabled' : ''
+                uiState.busy || uiState.pendingSkills.has(s.id) || isCliShared ? 'disabled' : ''
               } />
               <span class="slider"></span>
             </label>
@@ -572,6 +622,7 @@ function renderPresetsTab(snap: HubSnapshot): string {
 function renderPluginsTab(snap: HubSnapshot): string {
   const cards = snap.plugins
     .map((p) => {
+      const isPending = uiState.pendingPlugins.has(p.dir);
       return `
         <div class="panel-card" style="display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
@@ -581,7 +632,7 @@ function renderPluginsTab(snap: HubSnapshot): string {
             </div>
             <label class="switch" title="${p.canToggle ? '开启/关闭插件' : '不能在 Hub 内关闭自身'}">
               <input type="checkbox" data-toggle-plugin="${esc(p.dir)}" ${!p.disabled ? 'checked' : ''} ${
-                uiState.busy || !p.canToggle ? 'disabled' : ''
+                uiState.busy || isPending || !p.canToggle ? 'disabled' : ''
               } />
               <span class="slider"></span>
             </label>
@@ -589,6 +640,7 @@ function renderPluginsTab(snap: HubSnapshot): string {
           ${p.description ? `<div class="muted" style="font-size:12px;">${esc(p.description)}</div>` : ''}
           <div class="badge-row">
             <span class="badge ${p.disabled ? '' : 'ok'}">${p.disabled ? '已关闭' : '已开启'}</span>
+            ${isPending ? '<span class="pending-pill">切换中...</span>' : ''}
             <span class="badge">内含 Skills: ${p.skills.length}</span>
             ${p.mcpServers.length > 0 ? `<span class="badge">MCP: ${esc(p.mcpServers.join(', '))}</span>` : ''}
           </div>
@@ -831,14 +883,14 @@ function bindEvents(snap: HubSnapshot) {
   document.querySelectorAll<HTMLButtonElement>('[data-budget-disable-skill]').forEach((btn) => {
     btn.onclick = () => {
       const id = btn.dataset.budgetDisableSkill!;
-      void callServer('hub_toggle_skill', { id, enabled: false });
+      void toggleSkillOptimistic(id, false);
     };
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-budget-disable-plugin]').forEach((btn) => {
     btn.onclick = () => {
       const dir = btn.dataset.budgetDisablePlugin!;
-      void callServer('hub_toggle_plugin', { dir, enabled: false });
+      void togglePluginOptimistic(dir, false);
     };
   });
 
@@ -882,7 +934,7 @@ function bindEvents(snap: HubSnapshot) {
     input.onchange = () => {
       const id = input.dataset.toggleId!;
       const enabled = input.checked;
-      void callServer('hub_toggle_skill', { id, enabled });
+      void toggleSkillOptimistic(id, enabled);
     };
   });
 
@@ -977,10 +1029,7 @@ function bindEvents(snap: HubSnapshot) {
 
   document.querySelectorAll<HTMLInputElement>('[data-toggle-plugin]').forEach((input) => {
     input.onchange = () => {
-      void callServer('hub_toggle_plugin', {
-        dir: input.dataset.togglePlugin!,
-        enabled: input.checked,
-      });
+      void togglePluginOptimistic(input.dataset.togglePlugin!, input.checked);
     };
   });
 
@@ -1066,16 +1115,24 @@ function bindEvents(snap: HubSnapshot) {
     openAuxBtn.onclick = async () => {
       const filePath = openAuxBtn.dataset.path!;
       try {
-        type AppRequestFn = <S extends z.ZodTypeAny>(
+        type PassthroughOut = { isError?: boolean };
+        const passthroughResultSchema = {
+          '~standard': {
+            version: 1 as const,
+            vendor: 'skills-hub',
+            validate: (value: unknown) => ({ value: value as PassthroughOut }),
+          },
+        };
+        type AppRequestFn = (
           req: { method: string; params?: Record<string, unknown> },
-          schema: S
-        ) => Promise<z.infer<S>>;
+          schema: typeof passthroughResultSchema
+        ) => Promise<PassthroughOut>;
         const res = await (app as unknown as { request: AppRequestFn }).request(
           {
             method: 'com.google.antigravity/toggle-aux-pane',
             params: { tabType: 'fileView', uri: `file://${encodeURI(filePath)}` },
           },
-          z.object({ isError: z.boolean().optional() }).passthrough()
+          passthroughResultSchema
         );
         if (res?.isError) {
           showToast('当前视图不支持在侧栏直接打开文件（如全局边栏视图）', true);
@@ -1109,7 +1166,7 @@ async function boot() {
     if (!uiState.snapshot && !uiState.busy) {
       void callServer('hub_get_state', {});
     }
-  }, 250);
+  }, 80);
 }
 
 boot().catch((err) => {
