@@ -11,7 +11,7 @@ const testBundleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-core-bun
 const bundleOut = path.join(testBundleDir, 'bundle.mjs');
 await esbuild.build({
   stdin: {
-    contents: `export { HubService } from ${JSON.stringify(path.join(root, 'src/core/hub.ts'))};\nexport { parseSkillFrontmatter } from ${JSON.stringify(path.join(root, 'src/shared/frontmatter.ts'))};`,
+    contents: `export { HubService } from ${JSON.stringify(path.join(root, 'src/core/hub.ts'))};\nexport { computeTokenBudget } from ${JSON.stringify(path.join(root, 'src/core/budget.ts'))};\nexport { resolveHubPaths } from ${JSON.stringify(path.join(root, 'src/core/paths.ts'))};\nexport { parseSkillFrontmatter } from ${JSON.stringify(path.join(root, 'src/shared/frontmatter.ts'))};`,
     resolveDir: root,
     loader: 'ts',
   },
@@ -21,7 +21,7 @@ await esbuild.build({
   format: 'esm',
   outfile: bundleOut,
 });
-const { HubService, parseSkillFrontmatter } = await import(pathToFileURL(bundleOut).href);
+const { HubService, computeTokenBudget, resolveHubPaths, parseSkillFrontmatter } = await import(pathToFileURL(bundleOut).href);
 test.after(() => fs.rmSync(testBundleDir, { recursive: true, force: true }));
 
 function writeSkill(dir, dirName, skillMdContent) {
@@ -154,6 +154,142 @@ test('HubService scans, detects duplicates/broken symlinks/conflicts, and writes
       snap3.skills.find((s) => s.id === 'codex:codex-only-skill')?.zhTitle,
       '自定义 Codex 标题'
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('computeTokenBudget computes rules, skills, agents, mcp across enabled plugins only', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-budget-'));
+  try {
+    const agyConfigDir = path.join(tmp, 'gemini-config');
+    const pluginsDir = path.join(agyConfigDir, 'plugins');
+    const mcpCacheDir = path.join(tmp, 'mcp-cache');
+    const paths = resolveHubPaths({
+      homeDir: tmp,
+      agyConfigDir,
+      agyPluginsDir: pluginsDir,
+      agyMcpCacheDir: mcpCacheDir,
+    });
+
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.mkdirSync(path.join(agyConfigDir, 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(agyConfigDir, 'GEMINI.md'), 'A'.repeat(300), 'utf8'); // 100 tokens
+    fs.writeFileSync(
+      path.join(agyConfigDir, 'agents', 'steward.md'),
+      '---\nname: steward\ndescription: Maintain docs\n---\nBody',
+      'utf8'
+    );
+
+    // Enabled plugin with rule + skill + mcp
+    const pEnabled = path.join(pluginsDir, 'alpha');
+    fs.mkdirSync(path.join(pEnabled, 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(pEnabled, 'skills', 'alpha-skill'), { recursive: true });
+    fs.writeFileSync(path.join(pEnabled, 'rules', 'AGENTS.md'), 'B'.repeat(600), 'utf8'); // 200 tokens
+    fs.writeFileSync(
+      path.join(pEnabled, 'skills', 'alpha-skill', 'SKILL.md'),
+      '---\nname: alpha-skill\ndescription: Alpha plugin skill\n---\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pEnabled, 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { srv: { command: 'node' } } }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(mcpCacheDir, 'alpha_srv'), { recursive: true });
+    fs.writeFileSync(path.join(mcpCacheDir, 'alpha_srv', 'tool1.json'), 'C'.repeat(400), 'utf8'); // 100 tokens
+
+    // Disabled plugin should be excluded completely
+    const pDisabled = path.join(pluginsDir, 'beta');
+    fs.mkdirSync(path.join(pDisabled, 'rules'), { recursive: true });
+    fs.writeFileSync(path.join(pDisabled, 'rules', 'AGENTS.md'), 'D'.repeat(3000), 'utf8');
+
+    const plugins = [
+      { dir: 'alpha', name: 'alpha', disabled: false, isBuiltin: false, skills: ['alpha-skill'], mcpServers: ['srv'], canToggle: true },
+      { dir: 'beta', name: 'beta', disabled: true, isBuiltin: false, skills: [], mcpServers: [], canToggle: true },
+    ];
+    const skills = [
+      {
+        id: 'agy-personal:s1',
+        sourceId: 'agy-personal',
+        sourceLabel: 'AGY',
+        dirName: 's1',
+        name: 's1',
+        description: 'Normal model skill',
+        enabled: true,
+        manualOnly: false,
+        slashCommandDisabled: false,
+        skillMdPath: '/tmp/s1/SKILL.md',
+        skillDirPath: '/tmp/s1',
+        isSymlink: false,
+        brokenSymlink: false,
+        missingSkillMd: false,
+        hasScripts: false,
+        hasReferences: false,
+        hasAgents: false,
+        hasPlaybooks: false,
+        subdirs: [],
+        estimatedTokens: 20,
+        byteSize: 100,
+        zhTitle: '',
+        zhSummary: '',
+        zhScenario: '',
+        category: '测试',
+        tags: [],
+        dependsOn: [],
+        isTranslated: false,
+        isCustomTranslation: false,
+        duplicateSources: [],
+        missingDependencies: [],
+      },
+      {
+        id: 'pstack:reframe',
+        sourceId: 'pstack',
+        sourceLabel: 'pstack',
+        dirName: 'reframe',
+        name: 'reframe',
+        description: 'Manual only skill',
+        enabled: true,
+        manualOnly: true,
+        slashCommandDisabled: false,
+        skillMdPath: '/tmp/reframe/SKILL.md',
+        skillDirPath: '/tmp/reframe',
+        isSymlink: false,
+        brokenSymlink: false,
+        missingSkillMd: false,
+        hasScripts: false,
+        hasReferences: false,
+        hasAgents: false,
+        hasPlaybooks: false,
+        subdirs: [],
+        estimatedTokens: 0,
+        byteSize: 100,
+        zhTitle: '',
+        zhSummary: '',
+        zhScenario: '',
+        category: '测试',
+        tags: [],
+        dependsOn: [],
+        isTranslated: false,
+        isCustomTranslation: false,
+        duplicateSources: [],
+        missingDependencies: [],
+      },
+    ];
+
+    const budget = computeTokenBudget(paths, skills, plugins);
+    assert.equal(budget.rulesLimit, 20000);
+    assert.equal(budget.otherLimit, 20000);
+    assert.equal(budget.categories.rules.count, 2);
+    assert.equal(budget.rulesTokens, 300);
+    assert.equal(budget.rulesPercent, 1.5);
+    // Descending sort check
+    assert.ok(budget.categories.rules.items[0].tokens >= budget.categories.rules.items[1].tokens);
+    assert.equal(budget.categories.skills.count, 2); // s1 + alpha-skill (reframe excluded as manualOnly)
+    assert.equal(budget.manualOnlySkillsCount, 1);
+    assert.equal(budget.categories.agents.count, 1);
+    assert.equal(budget.categories.mcp.count, 1);
+    assert.equal(budget.categories.mcp.tokens, 100);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

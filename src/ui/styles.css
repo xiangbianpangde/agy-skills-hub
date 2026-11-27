@@ -628,3 +628,237 @@ html, body {
 .mono {
   font-family: var(--mono);
 }
+
+/* Token Budget Card ("技能与自定义") */
+.budget-section {
+  margin-top: 12px;
+}
+
+.budget-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.budget-heading-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.budget-card {
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  background: var(--bg-primary);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.budget-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.budget-bar-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.budget-bar-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.budget-bar-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.budget-bar-metric {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-bar-metric.over {
+  color: var(--text-danger);
+  font-weight: 600;
+}
+
+.budget-bar-track {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+  display: flex;
+}
+
+.budget-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+.budget-seg.rules {
+  background: #3b82f6;
+}
+
+.budget-seg.rules.warn {
+  background: #d97706;
+}
+
+.budget-seg.rules.over {
+  background: #dc2626;
+}
+
+.budget-seg.skills {
+  background: #2f8f3b;
+}
+
+.budget-seg.agents {
+  background: #9333ea;
+}
+
+.budget-seg.mcp {
+  background: #a89836;
+}
+
+.budget-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.budget-row-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.budget-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.budget-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.budget-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.budget-dot.rules {
+  background: #3b82f6;
+}
+
+.budget-dot.skills {
+  background: #2f8f3b;
+}
+
+.budget-dot.agents {
+  background: #9333ea;
+}
+
+.budget-dot.mcp {
+  background: #a89836;
+}
+
+.budget-row-title {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.budget-row-meta {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-expand-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-info);
+  cursor: pointer;
+}
+
+.budget-expand-btn:hover {
+  text-decoration: underline;
+}
+
+.budget-detail-list {
+  margin-left: 16px;
+  border: 1px solid var(--border-secondary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.budget-detail-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.budget-detail-item:last-child {
+  border-bottom: none;
+}
+
+.budget-detail-name {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.budget-detail-link {
+  color: var(--text-primary);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.budget-detail-link:hover {
+  color: var(--text-info);
+  text-decoration: underline;
+}
+
+.budget-detail-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+

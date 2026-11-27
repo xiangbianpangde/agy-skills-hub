@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { z } from 'zod';
 import type {
+  BudgetCategoryKey,
   HubSnapshot,
   LangMode,
   SkillDetail,
@@ -35,6 +36,8 @@ interface UiState {
   toast: { text: string; isError: boolean } | null;
   canSendMessage: boolean;
   syncResultMsg: string | null;
+  budgetCollapsed: boolean;
+  expandedBudget: Record<BudgetCategoryKey, boolean>;
 }
 
 const uiState: UiState = {
@@ -50,6 +53,13 @@ const uiState: UiState = {
   toast: null,
   canSendMessage: false,
   syncResultMsg: null,
+  budgetCollapsed: false,
+  expandedBudget: {
+    rules: false,
+    skills: false,
+    agents: false,
+    mcp: false,
+  },
 };
 
 let toastTimer: number | undefined;
@@ -203,6 +213,130 @@ function renderSkillTitle(s: SkillItem, mode: LangMode): { primary: string; seco
   };
 }
 
+function renderBudgetCard(snap: HubSnapshot): string {
+  const b = snap.budget;
+  if (!b) return '';
+
+  const rulesBarWidth = Math.min(100, Math.max(0, b.rulesPercent));
+  const rulesFillClass = b.rulesPercent > 100 ? 'over' : b.rulesPercent >= 85 ? 'warn' : '';
+
+  const skillsPct = Math.min(100, Math.max(0, b.categories.skills.percent));
+  const agentsPct = Math.min(100 - skillsPct, Math.max(0, b.categories.agents.percent));
+  const mcpPct = Math.min(100 - skillsPct - agentsPct, Math.max(0, b.categories.mcp.percent));
+
+  const rowOrder: BudgetCategoryKey[] = ['rules', 'skills', 'agents', 'mcp'];
+  const rowsHtml = rowOrder
+    .map((key) => {
+      const cat = b.categories[key];
+      const expanded = uiState.expandedBudget[key];
+      const itemsHtml = expanded
+        ? `
+          <div class="budget-detail-list">
+            ${
+              cat.items.length === 0
+                ? `<div class="muted" style="font-size:11.5px;padding:4px 0;">暂无启用项</div>`
+                : cat.items
+                    .map(
+                      (item) => `
+                  <div class="budget-detail-item">
+                    <div class="budget-detail-name">
+                      ${
+                        item.toggleSkillId
+                          ? `<span class="budget-detail-link" data-detail-id="${esc(item.toggleSkillId)}">${esc(item.name)}</span>`
+                          : `<span>${esc(item.name)}</span>`
+                      }
+                      <span class="badge">${esc(item.sourceLabel)}</span>
+                      ${item.note ? `<span class="muted">${esc(item.note)}</span>` : ''}
+                    </div>
+                    <div class="budget-detail-right">
+                      <span>${item.tokens.toLocaleString()} tokens (${item.percent}%)</span>
+                      ${
+                        item.toggleSkillId
+                          ? `<button class="btn btn-sm" data-budget-disable-skill="${esc(item.toggleSkillId)}" ${uiState.busy ? 'disabled' : ''}>关闭</button>`
+                          : item.togglePluginDir
+                            ? `<button class="btn btn-sm" data-budget-disable-plugin="${esc(item.togglePluginDir)}" ${uiState.busy ? 'disabled' : ''}>停用插件</button>`
+                            : ''
+                      }
+                    </div>
+                  </div>
+                `
+                    )
+                    .join('')
+            }
+            ${
+              key === 'skills' && b.manualOnlySkillsCount > 0
+                ? `<div class="muted" style="font-size:11px;padding-top:3px;">另有 ${b.manualOnlySkillsCount} 个已启用的 /命令 专用技能（disable-model-invocation: true）仅在手动调用时加载，平时占用 0 tokens。</div>`
+                : ''
+            }
+          </div>
+        `
+        : '';
+
+      return `
+        <div class="budget-row-wrap">
+          <div class="budget-row">
+            <div class="budget-row-left">
+              <span class="budget-dot ${key}"></span>
+              <span class="budget-row-title">${esc(cat.label)}</span>
+              <span class="budget-row-meta">(${cat.tokens.toLocaleString()} tokens) ${cat.percent}%</span>
+            </div>
+            <button class="budget-expand-btn" data-budget-expand="${key}">
+              ${expanded ? `收起明细 (${cat.count} 项)` : `展开明细 (${cat.count} 项)`}
+            </button>
+          </div>
+          ${itemsHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="budget-section">
+      <div class="budget-heading-row">
+        <span class="budget-heading-title">技能与自定义</span>
+        <button class="btn btn-sm" id="btn-toggle-budget-card">${uiState.budgetCollapsed ? '展开预算面板' : '收起预算面板'}</button>
+      </div>
+      ${
+        uiState.budgetCollapsed
+          ? ''
+          : `
+        <div class="budget-card">
+          <div class="budget-subtitle">
+            下方明细展示了规则、技能及 MCP 等自定义项的 Token 占用情况。若超出预算上限，体积较大的规则将自动降级为路径指针，过大的自定义项将被自动排除。
+          </div>
+
+          <div class="budget-bar-group">
+            <div class="budget-bar-header">
+              <span class="budget-bar-label">项目规则</span>
+              <span class="budget-bar-metric ${b.rulesOverBudget ? 'over' : ''}">${b.rulesTokens.toLocaleString()} / ${b.rulesLimit.toLocaleString()} tokens (${b.rulesPercent}%)</span>
+            </div>
+            <div class="budget-bar-track">
+              <div class="budget-seg rules ${rulesFillClass}" style="width:${rulesBarWidth}%"></div>
+            </div>
+          </div>
+
+          <div class="budget-bar-group">
+            <div class="budget-bar-header">
+              <span class="budget-bar-label">其他自定义项</span>
+              <span class="budget-bar-metric ${b.otherOverBudget ? 'over' : ''}">${b.otherTokens.toLocaleString()} / ${b.otherLimit.toLocaleString()} tokens (${b.otherPercent}%)</span>
+            </div>
+            <div class="budget-bar-track">
+              <div class="budget-seg skills" style="width:${skillsPct}%"></div>
+              <div class="budget-seg agents" style="width:${agentsPct}%"></div>
+              <div class="budget-seg mcp" style="width:${mcpPct}%"></div>
+            </div>
+          </div>
+
+          <div class="budget-rows">
+            ${rowsHtml}
+          </div>
+        </div>
+      `
+      }
+    </div>
+  `;
+}
+
 function renderHeader(snap: HubSnapshot): string {
   const mode = snap.langMode;
   return `
@@ -227,12 +361,13 @@ function renderHeader(snap: HubSnapshot): string {
 
     <div class="stats-row">
       <span class="stat-pill">已启用 <strong>${snap.stats.enabledSkills}</strong> / ${snap.stats.totalSkills}</span>
-      <span class="stat-pill">系统提示词估算 <strong>~${snap.stats.totalEstimatedTokens}</strong> tokens</span>
       <span class="stat-pill">中文翻译 <strong>${snap.stats.translatedSkills}</strong> / ${snap.stats.totalSkills}</span>
       ${snap.stats.errorCount > 0 ? `<span class="stat-pill danger">损坏 <strong>${snap.stats.errorCount}</strong></span>` : ''}
       ${snap.stats.warningCount > 0 ? `<span class="stat-pill warn">提醒 <strong>${snap.stats.warningCount}</strong></span>` : ''}
       ${uiState.syncResultMsg ? `<span class="stat-pill">${esc(uiState.syncResultMsg)}</span>` : ''}
     </div>
+
+    ${renderBudgetCard(snap)}
 
     <div class="tabs">
       <button class="tab-btn ${uiState.tab === 'skills' ? 'active' : ''}" data-tab="skills">全部 Skills (${snap.stats.totalSkills})</button>
@@ -676,6 +811,36 @@ function bindEvents(snap: HubSnapshot) {
   if (refreshBtn) {
     refreshBtn.onclick = () => void callServer('hub_get_state', {});
   }
+
+  const toggleBudgetBtn = document.getElementById('btn-toggle-budget-card');
+  if (toggleBudgetBtn) {
+    toggleBudgetBtn.onclick = () => {
+      uiState.budgetCollapsed = !uiState.budgetCollapsed;
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-budget-expand]').forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.budgetExpand as BudgetCategoryKey;
+      uiState.expandedBudget[key] = !uiState.expandedBudget[key];
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-budget-disable-skill]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.budgetDisableSkill!;
+      void callServer('hub_toggle_skill', { id, enabled: false });
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-budget-disable-plugin]').forEach((btn) => {
+    btn.onclick = () => {
+      const dir = btn.dataset.budgetDisablePlugin!;
+      void callServer('hub_toggle_plugin', { dir, enabled: false });
+    };
+  });
 
   const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
   if (searchInput) {

@@ -134,6 +134,44 @@ export interface SourceStatus extends SourceConfig {
   gitRemote?: string;
 }
 
+export type BudgetCategoryKey = 'rules' | 'skills' | 'agents' | 'mcp';
+
+export interface BudgetItem {
+  id: string;
+  name: string;
+  sourceLabel: string;
+  tokens: number;
+  percent: number;
+  path?: string;
+  /** Non-empty when item can be toggled directly from the breakdown (e.g. a skillId). */
+  toggleSkillId?: string;
+  /** Non-empty when item belongs to a toggleable plugin. */
+  togglePluginDir?: string;
+  note?: string;
+}
+
+export interface BudgetCategorySummary {
+  key: BudgetCategoryKey;
+  label: string;
+  tokens: number;
+  percent: number;
+  count: number;
+  items: BudgetItem[];
+}
+
+export interface TokenBudgetReport {
+  rulesLimit: number;
+  otherLimit: number;
+  rulesTokens: number;
+  rulesPercent: number;
+  otherTokens: number;
+  otherPercent: number;
+  rulesOverBudget: boolean;
+  otherOverBudget: boolean;
+  manualOnlySkillsCount: number;
+  categories: Record<BudgetCategoryKey, BudgetCategorySummary>;
+}
+
 export interface HubSnapshot {
   generatedAt: string;
   langMode: LangMode;
@@ -142,6 +180,7 @@ export interface HubSnapshot {
   presets: Preset[];
   plugins: PluginSummary[];
   doctor: DoctorReport;
+  budget: TokenBudgetReport;
   stats: {
     totalSkills: number;
     enabledSkills: number;

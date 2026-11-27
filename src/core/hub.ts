@@ -19,6 +19,7 @@ import {
 import { getBuiltinSources, resolveHubPaths, type HubPaths } from './paths.js';
 import { listInstalledPlugins, toggleAgyPlugin } from './plugins.js';
 import { readSkillDetailFromDisk, scanAllSources } from './scanner.js';
+import { computeTokenBudget } from './budget.js';
 import { loadHubState, saveHubState, type HubPersistedState } from './state.js';
 
 export class HubService {
@@ -52,6 +53,7 @@ export class HubService {
     const translatedSkills = skills.filter((s) => s.isTranslated).length;
     const warningCount = doctor.conflicts.filter((c) => c.severity === 'warning').length;
     const errorCount = doctor.conflicts.filter((c) => c.severity === 'error').length;
+    const budget = computeTokenBudget(this.paths, skills, plugins);
 
     return {
       generatedAt: new Date().toISOString(),
@@ -61,12 +63,13 @@ export class HubService {
       presets: this.getAllPresets(state),
       plugins,
       doctor,
+      budget,
       stats: {
         totalSkills: skills.length,
         enabledSkills: doctor.totalEnabled,
         translatedSkills,
         untranslatedSkills: skills.length - translatedSkills,
-        totalEstimatedTokens: doctor.totalEstimatedTokens,
+        totalEstimatedTokens: budget.categories.skills.tokens,
         warningCount,
         errorCount,
       },

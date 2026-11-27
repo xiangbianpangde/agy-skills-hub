@@ -13,6 +13,7 @@ function printHelp() {
   skills-hub preset apply <presetId>
   skills-hub sync [sourceId]
   skills-hub plugins
+  skills-hub budget [--json]
   skills-hub doctor
   skills-hub help
 
@@ -21,6 +22,7 @@ function printHelp() {
   skills-hub on pstack:reframe
   skills-hub off officecli-pptx
   skills-hub preset apply opus-pstack
+  skills-hub budget
   skills-hub doctor`);
 }
 
@@ -161,11 +163,43 @@ async function main() {
       return;
     }
 
+    case 'budget': {
+      const snap = await hub.getSnapshot();
+      const b = snap.budget;
+      if (flags.json === true) {
+        console.log(JSON.stringify(b, null, 2));
+        return;
+      }
+      console.log('=== 技能与自定义 Token 预算明细 ===');
+      console.log(
+        `项目规则：  ${b.rulesTokens.toLocaleString()} / ${b.rulesLimit.toLocaleString()} tokens (${b.rulesPercent}%) [${b.categories.rules.count} 项]`
+      );
+      console.log(
+        `其他自定义项：${b.otherTokens.toLocaleString()} / ${b.otherLimit.toLocaleString()} tokens (${b.otherPercent}%)`
+      );
+      for (const key of ['rules', 'skills', 'agents', 'mcp'] as const) {
+        const cat = b.categories[key];
+        console.log(`\n- ${cat.label} (${cat.tokens.toLocaleString()} tokens, ${cat.percent}%, ${cat.count} 项)`);
+        for (const item of cat.items) {
+          console.log(`    ${String(item.tokens).padStart(5)} tokens (${String(item.percent).padStart(4)}%) | ${item.name} [${item.sourceLabel}]`);
+        }
+      }
+      if (b.manualOnlySkillsCount > 0) {
+        console.log(
+          `\n注：另有 ${b.manualOnlySkillsCount} 个已启用的 /命令 专用技能（disable-model-invocation: true）平时占 0 tokens。`
+        );
+      }
+      return;
+    }
+
     case 'doctor': {
       const snap = await hub.getSnapshot();
+      const b = snap.budget;
       console.log('=== AGY Local Skills Hub 体检报告 ===');
       console.log(`启用技能：${snap.stats.enabledSkills}/${snap.stats.totalSkills}`);
-      console.log(`估算 Token：~${snap.stats.totalEstimatedTokens}`);
+      console.log(
+        `预算占用：规则 ${b.rulesTokens}/${b.rulesLimit} (${b.rulesPercent}%) | 其他自定义项 ${b.otherTokens}/${b.otherLimit} (${b.otherPercent}%: 技能 ${b.categories.skills.tokens} / 子代理 ${b.categories.agents.tokens} / MCP ${b.categories.mcp.tokens})`
+      );
       console.log(`中文覆盖：${snap.stats.translatedSkills}/${snap.stats.totalSkills}`);
       console.log(`清单路径：${snap.doctor.skillsJsonPath} (${snap.doctor.skillsJsonExists ? '已生效' : '尚未创建，使用默认全开'})`);
       console.log(`\n[关于 ~/.codex/skills]\n${snap.doctor.codexExplanation}`);

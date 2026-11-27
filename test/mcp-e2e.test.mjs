@@ -139,6 +139,12 @@ test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and
     assert.ok(!openCall.isError);
     assert.ok(Buffer.byteLength(JSON.stringify(openCall), 'utf8') < 1024 * 1024);
     assert.ok(openCall.structuredContent.skills.some((s) => s.id === 'agy-personal:sample-a'));
+    assert.equal(openCall.structuredContent.budget?.rulesLimit, 20000);
+    assert.equal(openCall.structuredContent.budget?.otherLimit, 20000);
+    assert.ok(openCall.structuredContent.budget?.categories?.rules);
+    assert.ok(openCall.structuredContent.budget?.categories?.skills);
+    assert.ok(openCall.structuredContent.budget?.categories?.agents);
+    assert.ok(openCall.structuredContent.budget?.categories?.mcp);
 
     // Toggle via app-only tool and verify detail read
     const toggleCall = await client.request('tools/call', {

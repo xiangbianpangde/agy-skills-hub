@@ -7,6 +7,12 @@ export interface HubPaths {
   agyConfigDir: string;
   agyPersonalSkillsDir: string;
   agySkillsJsonPath: string;
+  agyRulesDir: string;
+  agyAgentsDir: string;
+  agyGlobalGeminiMd: string;
+  agyGlobalAgentsMd: string;
+  agyGlobalMcpConfigPath: string;
+  agyMcpCacheDir: string;
   agyPluginsDir: string;
   agyBuiltinSkillsDir: string;
   agyCliSharedSkillsDir: string;
@@ -31,6 +37,14 @@ export function resolveHubPaths(overrides: Partial<HubPaths> = {}): HubPaths {
     agyConfigDir,
     agyPersonalSkillsDir: overrides.agyPersonalSkillsDir ?? path.join(agyConfigDir, 'skills'),
     agySkillsJsonPath: overrides.agySkillsJsonPath ?? path.join(agyConfigDir, 'skills.json'),
+    agyRulesDir: overrides.agyRulesDir ?? path.join(agyConfigDir, 'rules'),
+    agyAgentsDir: overrides.agyAgentsDir ?? path.join(agyConfigDir, 'agents'),
+    agyGlobalGeminiMd: overrides.agyGlobalGeminiMd ?? path.join(agyConfigDir, 'GEMINI.md'),
+    agyGlobalAgentsMd: overrides.agyGlobalAgentsMd ?? path.join(agyConfigDir, 'AGENTS.md'),
+    agyGlobalMcpConfigPath:
+      overrides.agyGlobalMcpConfigPath ?? path.join(agyConfigDir, 'mcp_config.json'),
+    agyMcpCacheDir:
+      overrides.agyMcpCacheDir ?? path.join(homeDir, '.gemini', 'antigravity', 'mcp'),
     agyPluginsDir: overrides.agyPluginsDir ?? path.join(agyConfigDir, 'plugins'),
     agyBuiltinSkillsDir:
       overrides.agyBuiltinSkillsDir ?? path.join(homeDir, '.gemini', 'antigravity', 'builtin', 'skills'),

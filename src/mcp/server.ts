@@ -97,9 +97,11 @@ function summarizeSnapshotForModel(snap: HubSnapshot): string {
     snap.doctor.conflicts.length > 0
       ? `发现 ${snap.doctor.conflicts.length} 条提醒（错误 ${snap.stats.errorCount}，警告 ${snap.stats.warningCount}）。`
       : '无冲突或损坏项。';
+  const b = snap.budget;
   return [
     `已打开 AGY Local Skills Hub。`,
-    `当前总计 ${snap.stats.totalSkills} 个技能，已启用 ${snap.stats.enabledSkills} 个（估算上下文占用约 ${snap.stats.totalEstimatedTokens} tokens），已附中文翻译 ${snap.stats.translatedSkills} 个。`,
+    `当前总计 ${snap.stats.totalSkills} 个技能，已启用 ${snap.stats.enabledSkills} 个，已附中文翻译 ${snap.stats.translatedSkills} 个。`,
+    `预算占用：项目规则 ${b.rulesTokens.toLocaleString()} / ${b.rulesLimit.toLocaleString()} tokens (${b.rulesPercent}%)；其他自定义项 ${b.otherTokens.toLocaleString()} / ${b.otherLimit.toLocaleString()} tokens (${b.otherPercent}%，含技能 ${b.categories.skills.tokens} / 子代理 ${b.categories.agents.tokens} / MCP ${b.categories.mcp.tokens})。`,
     `来源分布：${bySource}`,
     `体检状态：${issues}`,
   ].join('\n');
@@ -255,6 +257,18 @@ async function main() {
             return appResult(
               {
                 stats: snap.stats,
+                budget: {
+                  rulesTokens: snap.budget.rulesTokens,
+                  rulesLimit: snap.budget.rulesLimit,
+                  otherTokens: snap.budget.otherTokens,
+                  otherLimit: snap.budget.otherLimit,
+                  categories: {
+                    rules: { tokens: snap.budget.categories.rules.tokens, count: snap.budget.categories.rules.count },
+                    skills: { tokens: snap.budget.categories.skills.tokens, count: snap.budget.categories.skills.count },
+                    agents: { tokens: snap.budget.categories.agents.tokens, count: snap.budget.categories.agents.count },
+                    mcp: { tokens: snap.budget.categories.mcp.tokens, count: snap.budget.categories.mcp.count },
+                  },
+                },
                 sources: snap.sources.map((s) => ({
                   id: s.id,
                   label: s.zhLabel,
