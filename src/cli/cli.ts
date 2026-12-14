@@ -13,6 +13,7 @@ function printHelp() {
   skills-hub preset apply <presetId>
   skills-hub sync [sourceId]
   skills-hub plugins
+  skills-hub mcp <list | on <name> | off <name> | remove <name>> [--json]
   skills-hub budget [--json]
   skills-hub doctor
   skills-hub help
@@ -161,6 +162,54 @@ async function main() {
         );
       }
       return;
+    }
+
+    case 'mcp': {
+      const sub = positionals[1] || 'list';
+      if (sub === 'list') {
+        const snap = await hub.getSnapshot();
+        if (flags.json === true) {
+          console.log(JSON.stringify(snap.mcpServers, null, 2));
+          return;
+        }
+        console.log(
+          `共 ${snap.stats.totalMcpServers} 个 MCP 服务（已启用 ${snap.stats.enabledMcpServers}，缓存 ${snap.stats.totalMcpTools} 个工具）：\n`
+        );
+        for (const m of snap.mcpServers) {
+          const mark = m.effectiveEnabled ? '[ON ]' : '[OFF]';
+          const endpoint = m.transport === 'http' ? m.url : [m.command, ...(m.args ?? [])].join(' ');
+          console.log(
+            `${mark} ${m.namespacedName} [${m.scope}/${m.transport}] (${m.toolCount} tools, ~${m.estimatedTokens} tokens) ${endpoint ?? ''}`
+          );
+        }
+        return;
+      }
+      if (sub === 'on' || sub === 'enable') {
+        const target = positionals[2];
+        if (!target) throw new Error('请指定要启用的 MCP 服务名，例如: skills-hub mcp on chrome-devtools');
+        const snap = await hub.toggleMcp(target, true);
+        console.log(
+          `✅ 已启用 MCP 服务 ${target}（当前启用 ${snap.stats.enabledMcpServers}/${snap.stats.totalMcpServers}）。`
+        );
+        return;
+      }
+      if (sub === 'off' || sub === 'disable') {
+        const target = positionals[2];
+        if (!target) throw new Error('请指定要停用的 MCP 服务名，例如: skills-hub mcp off chrome-devtools');
+        const snap = await hub.toggleMcp(target, false);
+        console.log(
+          `⛔ 已停用 MCP 服务 ${target}（当前启用 ${snap.stats.enabledMcpServers}/${snap.stats.totalMcpServers}）。`
+        );
+        return;
+      }
+      if (sub === 'remove' || sub === 'rm') {
+        const target = positionals[2];
+        if (!target) throw new Error('请指定要删除的全局 MCP 服务名');
+        const snap = await hub.removeMcp(target);
+        console.log(`🗑️ 已删除全局 MCP 服务 ${target}（剩余 ${snap.stats.totalMcpServers} 个）。`);
+        return;
+      }
+      throw new Error(`未知 mcp 子命令: ${sub}`);
     }
 
     case 'budget': {

@@ -358,3 +358,139 @@ test('listInstalledPlugins scans user + builtin plugins with JSONC and config.js
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('HubService manages global and plugin MCP servers with secret preservation and cache details', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-mcp-test-'));
+  try {
+    const agyConfigDir = path.join(tmp, 'gemini-config');
+    const pluginsDir = path.join(agyConfigDir, 'plugins');
+    const mcpCacheDir = path.join(tmp, 'mcp-cache');
+    const hubDataDir = path.join(agyConfigDir, 'skills-hub');
+    const mcpConfigPath = path.join(agyConfigDir, 'mcp_config.json');
+
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.mkdirSync(path.join(agyConfigDir, 'skills'), { recursive: true });
+
+    fs.writeFileSync(
+      mcpConfigPath,
+      JSON.stringify({
+        mcpServers: {
+          'api-srv': {
+            url: 'https://example.com/mcp',
+            headers: { Authorization: 'Bearer super-secret-token-9876' },
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    // Cached tool schema + instructions for api-srv
+    fs.mkdirSync(path.join(mcpCacheDir, 'api-srv'), { recursive: true });
+    fs.writeFileSync(
+      path.join(mcpCacheDir, 'api-srv', 'fetch_data.json'),
+      JSON.stringify({ name: 'fetch_data', description: 'Fetch remote data' }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(mcpCacheDir, 'api-srv', 'instructions.md'), 'Use fetch_data carefully.', 'utf8');
+
+    // Plugin with MCP (including skills-hub self-protection check)
+    const selfPlugin = path.join(pluginsDir, 'skills-hub');
+    fs.mkdirSync(selfPlugin, { recursive: true });
+    fs.writeFileSync(path.join(selfPlugin, 'plugin.json'), '{"name":"skills-hub"}', 'utf8');
+    fs.writeFileSync(
+      path.join(selfPlugin, 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { hub: { command: 'node', args: ['server.mjs'] } } }),
+      'utf8'
+    );
+
+    const hub = new HubService({
+      homeDir: tmp,
+      agyConfigDir,
+      agyPersonalSkillsDir: path.join(agyConfigDir, 'skills'),
+      agySkillsJsonPath: path.join(agyConfigDir, 'skills.json'),
+      agyGlobalMcpConfigPath: mcpConfigPath,
+      agyMcpCacheDir: mcpCacheDir,
+      agyPluginsDir: pluginsDir,
+      agyBuiltinPluginsDir: path.join(tmp, 'builtin-plugins'),
+      agyBuiltinSkillsDir: path.join(tmp, 'builtin-skills'),
+      agyCliSharedSkillsDir: path.join(tmp, 'cli-shared'),
+      codexSkillsDir: path.join(tmp, 'codex-skills'),
+      agentsSharedSkillsDir: path.join(tmp, 'agents-skills'),
+      hubDataDir,
+      hubStatePath: path.join(hubDataDir, 'state.json'),
+      hubSourcesDir: path.join(hubDataDir, 'sources'),
+      pstackRepoDir: path.join(tmp, 'pstack'),
+      pstackSkillsDir: path.join(tmp, 'pstack', 'skills'),
+    });
+
+    const snap1 = await hub.getSnapshot();
+    assert.equal(snap1.stats.totalMcpServers, 2);
+    assert.equal(snap1.stats.enabledMcpServers, 2);
+    assert.equal(snap1.stats.totalMcpTools, 1);
+
+    const apiItem = snap1.mcpServers.find((m) => m.id === 'global:api-srv');
+    assert.ok(apiItem);
+    assert.equal(apiItem.transport, 'http');
+    assert.equal(apiItem.hasSecrets, true);
+    assert.deepEqual(apiItem.toolNames, ['fetch_data']);
+
+    // Detail masks secret and returns cached tools + instructions
+    const detail = await hub.getMcpDetail('global:api-srv');
+    assert.equal(detail.tools.length, 1);
+    assert.equal(detail.tools[0].description, 'Fetch remote data');
+    assert.equal(detail.instructions, 'Use fetch_data carefully.');
+    assert.ok(!detail.maskedHeaders.Authorization.includes('super-secret-token'));
+    assert.ok(detail.maskedHeaders.Authorization.endsWith('9876'));
+
+    // Toggle global MCP off -> updates mcp_config.json + .bak + budget
+    const snapOff = await hub.toggleMcp('global:api-srv', false);
+    assert.equal(snapOff.mcpServers.find((m) => m.id === 'global:api-srv')?.effectiveEnabled, false);
+    assert.equal(snapOff.budget.categories.mcp.count, 1); // only skills-hub_hub remains enabled
+    assert.ok(fs.existsSync(`${mcpConfigPath}.bak`));
+
+    // Cannot toggle skills-hub itself
+    await assert.rejects(() => hub.toggleMcp('plugin:skills-hub:hub', false), /不能在 Skills Hub 内关闭/);
+
+    // Update api-srv preserving secret header via preserve: true
+    await hub.saveMcp({
+      originalName: 'api-srv',
+      name: 'api-srv-v2',
+      transport: 'http',
+      url: 'https://example.com/v2/mcp',
+      headerEntries: [{ key: 'Authorization', value: '', preserve: true }],
+      disabled: false,
+    });
+    const rawAfterSave = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+    assert.equal(rawAfterSave.mcpServers['api-srv'], undefined);
+    assert.equal(rawAfterSave.mcpServers['api-srv-v2'].url, 'https://example.com/v2/mcp');
+    assert.equal(
+      rawAfterSave.mcpServers['api-srv-v2'].headers.Authorization,
+      'Bearer super-secret-token-9876'
+    );
+
+    // Add stdio MCP and validate bad inputs
+    await assert.rejects(
+      () => hub.saveMcp({ name: 'bad name', transport: 'stdio', command: 'node' }),
+      /仅支持/
+    );
+    await hub.saveMcp({
+      name: 'local-fs',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem'],
+      env: { LOG_LEVEL: 'info' },
+    });
+    const snapAdded = await hub.getSnapshot();
+    const localFs = snapAdded.mcpServers.find((m) => m.id === 'global:local-fs');
+    assert.ok(localFs);
+    assert.equal(localFs.transport, 'stdio');
+    assert.deepEqual(localFs.args, ['-y', '@modelcontextprotocol/server-filesystem']);
+
+    // Remove global MCP, reject removing plugin MCP
+    await assert.rejects(() => hub.removeMcp('plugin:skills-hub:hub'), /插件/);
+    const snapRemoved = await hub.removeMcp('global:local-fs');
+    assert.equal(snapRemoved.mcpServers.some((m) => m.id === 'global:local-fs'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

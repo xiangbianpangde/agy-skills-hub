@@ -4,7 +4,10 @@ import { BUILTIN_PRESETS } from '../data/default-presets.js';
 import type {
   HubSnapshot,
   LangMode,
+  McpServerDetail,
+  McpServerItem,
   Preset,
+  SaveMcpInput,
   SkillDetail,
   SkillItem,
   SourceConfig,
@@ -16,6 +19,13 @@ import {
   readSkillsManifest,
   writeSkillsManifestAtomic,
 } from './manifest.js';
+import {
+  listMcpServers,
+  readMcpServerDetail,
+  removeGlobalMcpServer,
+  saveGlobalMcpServer,
+  toggleGlobalMcpServer,
+} from './mcp.js';
 import { getBuiltinSources, resolveHubPaths, type HubPaths } from './paths.js';
 import { listInstalledPlugins, toggleAgyPlugin } from './plugins.js';
 import { readSkillDetailFromDisk, scanAllSources } from './scanner.js';
@@ -49,11 +59,14 @@ export class HubService {
       scanAllSources(sources, manifest, state.translations, this.paths),
       listInstalledPlugins(this.paths),
     ]);
+    const mcpServers = listMcpServers(this.paths, plugins);
 
     const translatedSkills = skills.filter((s) => s.isTranslated).length;
     const warningCount = doctor.conflicts.filter((c) => c.severity === 'warning').length;
     const errorCount = doctor.conflicts.filter((c) => c.severity === 'error').length;
-    const budget = computeTokenBudget(this.paths, skills, plugins);
+    const budget = computeTokenBudget(this.paths, skills, plugins, mcpServers);
+    const enabledMcpServers = mcpServers.filter((m) => m.effectiveEnabled).length;
+    const totalMcpTools = mcpServers.reduce((sum, m) => sum + m.toolCount, 0);
 
     return {
       generatedAt: new Date().toISOString(),
@@ -62,6 +75,7 @@ export class HubService {
       skills,
       presets: this.getAllPresets(state),
       plugins,
+      mcpServers,
       doctor,
       budget,
       stats: {
@@ -72,6 +86,9 @@ export class HubService {
         totalEstimatedTokens: budget.categories.skills.tokens,
         warningCount,
         errorCount,
+        totalMcpServers: mcpServers.length,
+        enabledMcpServers,
+        totalMcpTools,
       },
     };
   }
@@ -437,6 +454,58 @@ export class HubService {
 
   async togglePlugin(dir: string, enabled: boolean): Promise<HubSnapshot> {
     await toggleAgyPlugin(dir, enabled);
+    return this.getSnapshot();
+  }
+
+  private findMcpServer(snapshot: HubSnapshot, idOrName: string): McpServerItem {
+    const exact = snapshot.mcpServers.find(
+      (m) => m.id === idOrName || m.namespacedName === idOrName
+    );
+    if (exact) return exact;
+    const matches = snapshot.mcpServers.filter((m) => m.name === idOrName);
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      throw new Error(
+        `存在多个同名 MCP 服务 "${idOrName}"（${matches.map((m) => m.id).join(', ')}），请使用完整 ID 精确指定。`
+      );
+    }
+    throw new Error(`未找到 MCP 服务: ${idOrName}`);
+  }
+
+  async getMcpDetail(idOrName: string): Promise<McpServerDetail> {
+    const snapshot = await this.getSnapshot();
+    const target = this.findMcpServer(snapshot, idOrName);
+    return readMcpServerDetail(this.paths, target);
+  }
+
+  async toggleMcp(idOrName: string, enabled: boolean): Promise<HubSnapshot> {
+    const snapshot = await this.getSnapshot();
+    const target = this.findMcpServer(snapshot, idOrName);
+    if (target.scope === 'global') {
+      toggleGlobalMcpServer(this.paths.agyGlobalMcpConfigPath, target.name, enabled);
+    } else {
+      if (!target.canToggle || !target.pluginDir) {
+        throw new Error('不能在 Skills Hub 内关闭 skills-hub 自身（请使用 AGY 插件页操作）。');
+      }
+      await toggleAgyPlugin(target.pluginDir, enabled);
+    }
+    return this.getSnapshot();
+  }
+
+  async saveMcp(input: SaveMcpInput): Promise<HubSnapshot> {
+    saveGlobalMcpServer(this.paths.agyGlobalMcpConfigPath, input);
+    return this.getSnapshot();
+  }
+
+  async removeMcp(idOrName: string): Promise<HubSnapshot> {
+    const snapshot = await this.getSnapshot();
+    const target = this.findMcpServer(snapshot, idOrName);
+    if (target.scope !== 'global') {
+      throw new Error(
+        `"${target.namespacedName}" 由插件 ${target.pluginName || target.pluginDir} 提供，请通过停用或卸载对应插件管理。`
+      );
+    }
+    removeGlobalMcpServer(this.paths.agyGlobalMcpConfigPath, target.name);
     return this.getSnapshot();
   }
 

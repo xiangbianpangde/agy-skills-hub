@@ -100,7 +100,7 @@ function summarizeSnapshotForModel(snap: HubSnapshot): string {
   const b = snap.budget;
   return [
     `已打开 AGY Local Skills Hub。`,
-    `当前总计 ${snap.stats.totalSkills} 个技能，已启用 ${snap.stats.enabledSkills} 个，已附中文翻译 ${snap.stats.translatedSkills} 个。`,
+    `当前总计 ${snap.stats.totalSkills} 个技能（已启用 ${snap.stats.enabledSkills}），${snap.stats.totalMcpServers} 个 MCP 服务（已启用 ${snap.stats.enabledMcpServers}，缓存 ${snap.stats.totalMcpTools} 个工具），已附中文翻译 ${snap.stats.translatedSkills} 个。`,
     `预算占用：项目规则 ${b.rulesTokens.toLocaleString()} / ${b.rulesLimit.toLocaleString()} tokens (${b.rulesPercent}%)；其他自定义项 ${b.otherTokens.toLocaleString()} / ${b.otherLimit.toLocaleString()} tokens (${b.otherPercent}%，含技能 ${b.categories.skills.tokens} / 子代理 ${b.categories.agents.tokens} / MCP ${b.categories.mcp.tokens})。`,
     `来源分布：${bySource}`,
     `体检状态：${issues}`,
@@ -175,10 +175,13 @@ async function main() {
     {
       title: 'Skills Hub',
       description:
-        '打开 AGY 本地 Skills Hub 可视化管理面板：集中开关 AGY、pstack、Codex、.agents 的所有 Skills，查看中文翻译、切换预设、同步远程仓库并排查冲突。',
+        '打开 AGY 本地 Skills Hub 可视化管理面板：集中开关 AGY、pstack、Codex、.agents 的所有 Skills，管理全局/插件 MCP 服务、切换预设、同步远程仓库并排查冲突。',
       inputSchema: {
         source: z.string().optional().describe('可选：初始筛选的来源 ID，如 pstack、codex、agy-personal'),
-        tab: z.enum(['skills', 'presets', 'plugins', 'sources']).optional().describe('可选：初始打开的标签页'),
+        tab: z
+          .enum(['skills', 'presets', 'plugins', 'mcp', 'sources'])
+          .optional()
+          .describe('可选：初始打开的标签页'),
         query: z.string().optional().describe('可选：初始搜索关键词'),
       },
       _meta: {
@@ -219,7 +222,7 @@ async function main() {
     {
       title: 'Manage Skills Hub',
       description:
-        '通过指令查询或修改 AGY Skills Hub：查看摘要、开关单个/批量 Skill、应用预设、同步 Git 来源、保存中文翻译或运行冲突体检。',
+        '通过指令查询或修改 AGY Skills Hub：查看摘要、开关单个/批量 Skill、管理 MCP 服务（列表/开关/增改/删除）、应用预设、同步 Git 来源、保存中文翻译或运行冲突体检。',
       inputSchema: {
         action: z.enum([
           'summary',
@@ -229,10 +232,14 @@ async function main() {
           'sync_source',
           'save_translations',
           'doctor',
+          'mcp_list',
+          'mcp_toggle',
+          'mcp_save',
+          'mcp_remove',
         ]),
-        id: z.string().optional().describe('toggle 时传入 skill ID (sourceId:dirName) 或目录名'),
+        id: z.string().optional().describe('toggle / mcp_toggle / mcp_remove 时传入 skill 或 MCP ID/名称'),
         ids: z.array(z.string()).optional().describe('batch_toggle 时传入 skill ID 列表'),
-        enabled: z.boolean().optional().describe('toggle / batch_toggle 目标开关状态'),
+        enabled: z.boolean().optional().describe('toggle / batch_toggle / mcp_toggle 目标开关状态'),
         presetId: z.string().optional().describe('apply_preset 时传入预设 ID'),
         sourceId: z.string().optional().describe('sync_source 时可选传入来源 ID'),
         translations: z
@@ -247,6 +254,20 @@ async function main() {
           )
           .optional()
           .describe('save_translations 时传入中文翻译列表'),
+        mcp: z
+          .object({
+            originalName: z.string().optional(),
+            name: z.string(),
+            transport: z.enum(['stdio', 'http']),
+            command: z.string().optional(),
+            args: z.array(z.string()).optional(),
+            url: z.string().optional(),
+            env: z.record(z.string(), z.string()).optional(),
+            headers: z.record(z.string(), z.string()).optional(),
+            disabled: z.boolean().optional(),
+          })
+          .optional()
+          .describe('mcp_save 时传入全局 MCP 配置'),
       },
     },
     async (args) => {
@@ -274,6 +295,15 @@ async function main() {
                   label: s.zhLabel,
                   enabled: s.enabledCount,
                   total: s.skillCount,
+                })),
+                mcpServers: snap.mcpServers.map((m) => ({
+                  id: m.id,
+                  name: m.namespacedName,
+                  scope: m.scope,
+                  transport: m.transport,
+                  enabled: m.effectiveEnabled,
+                  toolCount: m.toolCount,
+                  estimatedTokens: m.estimatedTokens,
                 })),
                 untranslated: snap.skills
                   .filter((s) => !s.isTranslated)
@@ -332,6 +362,54 @@ async function main() {
             return appResult(
               { doctor: snap.doctor, stats: snap.stats },
               `${snap.doctor.codexExplanation}\n冲突/提醒数：${snap.doctor.conflicts.length}`
+            );
+          }
+          case 'mcp_list': {
+            const snap = await hub.getSnapshot();
+            const summaryLines = snap.mcpServers.map(
+              (m) =>
+                `${m.effectiveEnabled ? '[ON ]' : '[OFF]'} ${m.namespacedName} (${m.scope}, ${m.transport}, ${m.toolCount} tools, ~${m.estimatedTokens} tokens)`
+            );
+            return appResult(
+              {
+                stats: {
+                  totalMcpServers: snap.stats.totalMcpServers,
+                  enabledMcpServers: snap.stats.enabledMcpServers,
+                  totalMcpTools: snap.stats.totalMcpTools,
+                },
+                mcpServers: snap.mcpServers,
+              },
+              `共 ${snap.stats.totalMcpServers} 个 MCP 服务（已启用 ${snap.stats.enabledMcpServers}）：\n${summaryLines.join('\n')}`
+            );
+          }
+          case 'mcp_toggle': {
+            if (!args.id || typeof args.enabled !== 'boolean') {
+              throw new Error('mcp_toggle 操作需要提供 id 和 enabled');
+            }
+            const snap = await hub.toggleMcp(args.id, args.enabled);
+            return appResult(
+              { ok: true, id: args.id, enabled: args.enabled, stats: snap.stats },
+              `已${args.enabled ? '启用' : '停用'} MCP 服务 ${args.id}，当前启用 ${snap.stats.enabledMcpServers}/${snap.stats.totalMcpServers} 个 MCP 服务。`
+            );
+          }
+          case 'mcp_save': {
+            if (!args.mcp) {
+              throw new Error('mcp_save 操作需要提供 mcp 配置对象');
+            }
+            const snap = await hub.saveMcp(args.mcp);
+            return appResult(
+              { ok: true, name: args.mcp.name, stats: snap.stats },
+              `已保存全局 MCP 服务 ${args.mcp.name}，当前共 ${snap.stats.totalMcpServers} 个 MCP 服务。`
+            );
+          }
+          case 'mcp_remove': {
+            if (!args.id) {
+              throw new Error('mcp_remove 操作需要提供 id（MCP 服务名称或 ID）');
+            }
+            const snap = await hub.removeMcp(args.id);
+            return appResult(
+              { ok: true, id: args.id, stats: snap.stats },
+              `已删除全局 MCP 服务 ${args.id}，当前共 ${snap.stats.totalMcpServers} 个 MCP 服务。`
             );
           }
         }
@@ -563,6 +641,109 @@ async function main() {
     async (args) => {
       try {
         return appResult(await hub.togglePlugin(args.dir, args.enabled));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'hub_get_mcp_detail',
+    {
+      title: 'Get MCP Server Detail',
+      description: 'App-only: inspect cached tool schemas, instructions, and masked config of an MCP server.',
+      inputSchema: {
+        id: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        return appResult(await hub.getMcpDetail(args.id));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'hub_toggle_mcp',
+    {
+      title: 'Toggle MCP Server',
+      description: 'App-only: enable or disable a global MCP server (or parent plugin for plugin MCP).',
+      inputSchema: {
+        id: z.string(),
+        enabled: z.boolean(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        return appResult(await hub.toggleMcp(args.id, args.enabled));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'hub_save_mcp',
+    {
+      title: 'Save Global MCP Server',
+      description: 'App-only: create or update a global MCP server in ~/.gemini/config/mcp_config.json.',
+      inputSchema: {
+        originalName: z.string().optional(),
+        name: z.string(),
+        transport: z.enum(['stdio', 'http']),
+        command: z.string().optional(),
+        args: z.array(z.string()).optional(),
+        url: z.string().optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        envEntries: z
+          .array(
+            z.object({
+              key: z.string(),
+              value: z.string(),
+              preserve: z.boolean().optional(),
+            })
+          )
+          .optional(),
+        headerEntries: z
+          .array(
+            z.object({
+              key: z.string(),
+              value: z.string(),
+              preserve: z.boolean().optional(),
+            })
+          )
+          .optional(),
+        disabled: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        return appResult(await hub.saveMcp(args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'hub_remove_mcp',
+    {
+      title: 'Remove Global MCP Server',
+      description: 'App-only: delete a global MCP server from ~/.gemini/config/mcp_config.json.',
+      inputSchema: {
+        id: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        return appResult(await hub.removeMcp(args.id));
       } catch (err) {
         return errorResult(err);
       }

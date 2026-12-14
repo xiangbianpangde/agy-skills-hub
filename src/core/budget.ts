@@ -4,10 +4,12 @@ import { parseSkillFrontmatter } from '../shared/frontmatter.js';
 import type {
   BudgetCategorySummary,
   BudgetItem,
+  McpServerItem,
   PluginSummary,
   SkillItem,
   TokenBudgetReport,
 } from '../shared/types.js';
+import { listMcpServers } from './mcp.js';
 import type { HubPaths } from './paths.js';
 
 const BUDGET_LIMIT = 20_000;
@@ -220,89 +222,23 @@ function collectAgentItems(paths: HubPaths, enabledPlugins: PluginSummary[]): Bu
   return items.sort((a, b) => b.tokens - a.tokens);
 }
 
-function collectMcpItems(paths: HubPaths, enabledPlugins: PluginSummary[]): BudgetItem[] {
-  const items: BudgetItem[] = [];
-
-  const measureServer = (
-    cacheKey: string,
-    displayName: string,
-    sourceLabel: string,
-    configPath: string,
-    togglePluginDir?: string
-  ) => {
-    const cacheDir = path.join(paths.agyMcpCacheDir, cacheKey);
-    let totalBytes = 0;
-    let fileCount = 0;
-    if (fs.existsSync(cacheDir)) {
-      try {
-        for (const f of fs.readdirSync(cacheDir)) {
-          if (!f.endsWith('.json') && f !== 'instructions.md') continue;
-          const fp = path.join(cacheDir, f);
-          if (!fs.statSync(fp).isFile()) continue;
-          totalBytes += fs.statSync(fp).size;
-          fileCount++;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    const hasCache = fileCount > 0;
-    const tokens = hasCache ? Math.max(1, Math.ceil(totalBytes / 4.0)) : 80;
-    items.push({
-      id: `mcp:${cacheKey}`,
-      name: displayName,
-      sourceLabel,
-      tokens,
-      percent: pctOfBudget(tokens),
-      path: hasCache ? cacheDir : configPath,
-      togglePluginDir,
-      note: hasCache ? `${fileCount} 个工具定义/说明` : '尚未缓存 Schema（估算基准）',
-    });
-  };
-
-  // User global mcp_config.json
-  if (fs.existsSync(paths.agyGlobalMcpConfigPath)) {
-    try {
-      const raw = readTextSafe(paths.agyGlobalMcpConfigPath).trim();
-      if (raw) {
-        const parsed = JSON.parse(raw) as {
-          mcpServers?: Record<string, { disabled?: boolean }>;
-        };
-        for (const [serverName, cfg] of Object.entries(parsed.mcpServers ?? {})) {
-          if (cfg?.disabled) continue;
-          measureServer(serverName, serverName, '全局 mcp_config.json', paths.agyGlobalMcpConfigPath);
-        }
-      }
-    } catch {
-      // ignore invalid or empty json
-    }
-  }
-
-  // Enabled plugins mcp_config.json
-  for (const plugin of enabledPlugins) {
-    const mcpPath = path.join(paths.agyPluginsDir, plugin.dir, 'mcp_config.json');
-    if (!fs.existsSync(mcpPath)) continue;
-    try {
-      const parsed = JSON.parse(readTextSafe(mcpPath)) as {
-        mcpServers?: Record<string, { disabled?: boolean }>;
-      };
-      for (const [serverName, cfg] of Object.entries(parsed.mcpServers ?? {})) {
-        if (cfg?.disabled) continue;
-        const namespaced = `${plugin.dir}_${serverName}`;
-        measureServer(
-          namespaced,
-          namespaced,
-          `插件 ${plugin.displayName || plugin.name}`,
-          mcpPath,
-          plugin.canToggle ? plugin.dir : undefined
-        );
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return items.sort((a, b) => b.tokens - a.tokens);
+function collectMcpItems(mcpServers: McpServerItem[]): BudgetItem[] {
+  return mcpServers
+    .filter((s) => s.effectiveEnabled)
+    .map((s) => ({
+      id: `mcp:${s.namespacedName}`,
+      name: s.namespacedName,
+      sourceLabel: s.sourceLabel,
+      tokens: s.estimatedTokens,
+      percent: pctOfBudget(s.estimatedTokens),
+      path: s.cacheDir ?? s.configPath,
+      toggleMcpId: s.scope === 'global' ? s.id : undefined,
+      togglePluginDir: s.scope === 'plugin' && s.canToggle ? s.pluginDir : undefined,
+      note: s.hasCache
+        ? `${s.toolCount + (s.hasInstructions ? 1 : 0)} 个工具定义/说明`
+        : '尚未缓存 Schema（估算基准）',
+    }))
+    .sort((a, b) => b.tokens - a.tokens);
 }
 
 function buildCategory(
@@ -324,14 +260,16 @@ function buildCategory(
 export function computeTokenBudget(
   paths: HubPaths,
   skills: SkillItem[],
-  plugins: PluginSummary[]
+  plugins: PluginSummary[],
+  mcpServers?: McpServerItem[]
 ): TokenBudgetReport {
   const enabledPlugins = plugins.filter((p) => !p.disabled);
+  const resolvedMcp = mcpServers ?? listMcpServers(paths, plugins);
 
   const ruleItems = collectRuleFiles(paths, enabledPlugins);
   const { items: skillItems, manualOnlyCount } = collectSkillItems(paths, skills, enabledPlugins);
   const agentItems = collectAgentItems(paths, enabledPlugins);
-  const mcpItems = collectMcpItems(paths, enabledPlugins);
+  const mcpItems = collectMcpItems(resolvedMcp);
 
   const rules = buildCategory('rules', '项目规则', ruleItems);
   const skillsCat = buildCategory('skills', '技能列表', skillItems);

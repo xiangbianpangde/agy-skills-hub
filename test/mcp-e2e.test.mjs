@@ -50,6 +50,7 @@ function createMcpClient(proc) {
 
 test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and working tools', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-hub-mcp-e2e-'));
+  const agyConfigDir = path.join(tmp, 'agy-config');
   const agySkills = path.join(tmp, 'agy-skills');
   const codexSkills = path.join(tmp, 'codex-skills');
   const agentsSkills = path.join(tmp, 'agents-skills');
@@ -57,9 +58,18 @@ test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and
   const stateDir = path.join(tmp, 'state');
   const skillsJson = path.join(tmp, 'skills.json');
 
-  for (const d of [agySkills, codexSkills, agentsSkills, pstackSkills, stateDir]) {
+  for (const d of [agyConfigDir, agySkills, codexSkills, agentsSkills, pstackSkills, stateDir]) {
     fs.mkdirSync(d, { recursive: true });
   }
+  fs.writeFileSync(
+    path.join(agyConfigDir, 'mcp_config.json'),
+    JSON.stringify({
+      mcpServers: {
+        demo: { command: 'node', args: ['demo.js'] },
+      },
+    }),
+    'utf8'
+  );
   fs.mkdirSync(path.join(agySkills, 'sample-a'), { recursive: true });
   fs.writeFileSync(
     path.join(agySkills, 'sample-a', 'SKILL.md'),
@@ -79,6 +89,8 @@ test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and
       serverPath,
       '--ui-html',
       uiHtmlPath,
+      '--agy-config-dir',
+      agyConfigDir,
       '--state-dir',
       stateDir,
       '--agy-skills-dir',
@@ -130,15 +142,19 @@ test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and
     assert.ok(!/<script[^>]+src=/i.test(htmlItem.text), 'must not have external script src');
     assert.ok(!/<link[^>]+href=["']https?:/i.test(htmlItem.text), 'must not have external CSS href');
     assert.ok(htmlItem.text.includes('ui/initialize'), 'must bundle ext-apps App handshake');
+    assert.ok(htmlItem.text.includes('data-tab="mcp"'), 'UI HTML must include MCP management tab');
+    assert.ok(htmlItem.text.includes('hub_save_mcp'), 'UI HTML must bundle MCP save tool call');
 
     // Call open_skills_hub with {} (entrypoint style) and check payload < 1 MiB
     const openCall = await client.request('tools/call', {
       name: 'open_skills_hub',
-      arguments: {},
+      arguments: { tab: 'mcp' },
     });
     assert.ok(!openCall.isError);
     assert.ok(Buffer.byteLength(JSON.stringify(openCall), 'utf8') < 1024 * 1024);
     assert.ok(openCall.structuredContent.skills.some((s) => s.id === 'agy-personal:sample-a'));
+    assert.ok(openCall.structuredContent.mcpServers.some((m) => m.id === 'global:demo'));
+    assert.equal(openCall.structuredContent.initialFilter?.tab, 'mcp');
     assert.equal(openCall.structuredContent.budget?.rulesLimit, 20000);
     assert.equal(openCall.structuredContent.budget?.otherLimit, 20000);
     assert.ok(openCall.structuredContent.budget?.categories?.rules);
@@ -162,6 +178,52 @@ test('MCP App server exposes SEP-1865 + Antigravity metadata, valid UI HTML, and
       arguments: { id: 'pstack:reframe' },
     });
     assert.ok(detailCall.structuredContent.content.includes('# Reframe'));
+
+    // MCP app-only & model tools E2E
+    const mcpToggleCall = await client.request('tools/call', {
+      name: 'hub_toggle_mcp',
+      arguments: { id: 'global:demo', enabled: false },
+    });
+    assert.ok(!mcpToggleCall.isError);
+    assert.equal(
+      mcpToggleCall.structuredContent.mcpServers.find((m) => m.id === 'global:demo')?.effectiveEnabled,
+      false
+    );
+
+    const mcpSaveCall = await client.request('tools/call', {
+      name: 'hub_save_mcp',
+      arguments: {
+        name: 'remote-api',
+        transport: 'http',
+        url: 'https://example.com/mcp',
+      },
+    });
+    assert.ok(!mcpSaveCall.isError);
+    assert.ok(mcpSaveCall.structuredContent.mcpServers.some((m) => m.id === 'global:remote-api'));
+
+    const mcpDetailCall = await client.request('tools/call', {
+      name: 'hub_get_mcp_detail',
+      arguments: { id: 'global:remote-api' },
+    });
+    assert.ok(!mcpDetailCall.isError);
+    assert.equal(mcpDetailCall.structuredContent.url, 'https://example.com/mcp');
+
+    const mcpListCall = await client.request('tools/call', {
+      name: 'skills_hub_manage',
+      arguments: { action: 'mcp_list' },
+    });
+    assert.ok(!mcpListCall.isError);
+    assert.ok(mcpListCall.content[0].text.includes('remote-api'));
+
+    const mcpRemoveCall = await client.request('tools/call', {
+      name: 'hub_remove_mcp',
+      arguments: { id: 'global:remote-api' },
+    });
+    assert.ok(!mcpRemoveCall.isError);
+    assert.equal(
+      mcpRemoveCall.structuredContent.mcpServers.some((m) => m.id === 'global:remote-api'),
+      false
+    );
   } finally {
     proc.kill();
     fs.rmSync(tmp, { recursive: true, force: true });

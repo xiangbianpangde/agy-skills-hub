@@ -7,11 +7,37 @@ import type {
   BudgetCategoryKey,
   HubSnapshot,
   LangMode,
+  McpScope,
+  McpServerDetail,
+  McpServerItem,
+  McpTransport,
   SkillDetail,
   SkillItem,
 } from '../shared/types.js';
 
-type TabKey = 'skills' | 'presets' | 'plugins' | 'sources';
+type TabKey = 'skills' | 'presets' | 'plugins' | 'mcp' | 'sources';
+type McpScopeFilter = 'all' | McpScope;
+type McpStatusFilter = 'all' | 'enabled' | 'disabled';
+
+interface McpFormRow {
+  key: string;
+  value: string;
+  preserve?: boolean;
+  maskedHint?: string;
+}
+
+interface McpFormState {
+  mode: 'create' | 'edit';
+  originalName?: string;
+  name: string;
+  transport: McpTransport;
+  command: string;
+  argsText: string;
+  url: string;
+  disabled: boolean;
+  envRows: McpFormRow[];
+  headerRows: McpFormRow[];
+}
 type QuickFilter =
   | 'all'
   | 'enabled'
@@ -29,11 +55,19 @@ interface UiState {
   quickFilter: QuickFilter;
   categoryFilter: string;
   query: string;
+  mcpScopeFilter: McpScopeFilter;
+  mcpStatusFilter: McpStatusFilter;
+  mcpQuery: string;
   busy: boolean;
   pendingSkills: Set<string>;
   pendingPlugins: Set<string>;
+  pendingMcp: Set<string>;
   detail: SkillDetail | null;
   detailLoading: boolean;
+  mcpDetail: McpServerDetail | null;
+  mcpDetailLoading: boolean;
+  mcpForm: McpFormState | null;
+  confirmDeleteMcp: string | null;
   toast: { text: string; isError: boolean } | null;
   canSendMessage: boolean;
   syncResultMsg: string | null;
@@ -48,11 +82,19 @@ const uiState: UiState = {
   quickFilter: 'all',
   categoryFilter: 'all',
   query: '',
+  mcpScopeFilter: 'all',
+  mcpStatusFilter: 'all',
+  mcpQuery: '',
   busy: false,
   pendingSkills: new Set<string>(),
   pendingPlugins: new Set<string>(),
+  pendingMcp: new Set<string>(),
   detail: null,
   detailLoading: false,
+  mcpDetail: null,
+  mcpDetailLoading: false,
+  mcpForm: null,
+  confirmDeleteMcp: null,
   toast: null,
   canSendMessage: false,
   syncResultMsg: null,
@@ -105,7 +147,10 @@ function ingestSnapshotPayload(raw: unknown) {
     if (init) {
       if (init.tab) uiState.tab = init.tab;
       if (init.source) uiState.sourceFilter = init.source;
-      if (init.query) uiState.query = init.query;
+      if (init.query) {
+        if (init.tab === 'mcp') uiState.mcpQuery = init.query;
+        else uiState.query = init.query;
+      }
     }
     if (typeof obj.syncLogs !== 'undefined' && Array.isArray(obj.syncLogs)) {
       uiState.syncResultMsg = obj.syncLogs.join(' | ');
@@ -186,6 +231,159 @@ async function togglePluginOptimistic(dir: string, enabled: boolean) {
     target.disabled = prevDisabled;
   }
   render();
+}
+
+async function toggleMcpOptimistic(id: string, enabled: boolean) {
+  const snap = uiState.snapshot;
+  const target = snap?.mcpServers.find((m) => m.id === id);
+  const prevEffective = target?.effectiveEnabled;
+  const prevDisabled = target?.disabled;
+
+  if (target) {
+    target.effectiveEnabled = enabled;
+    if (target.scope === 'global') {
+      target.disabled = !enabled;
+    }
+  }
+  uiState.pendingMcp.add(id);
+  render();
+
+  const res = await callServer('hub_toggle_mcp', { id, enabled }, { lockGlobal: false });
+  uiState.pendingMcp.delete(id);
+  if (!res && target && typeof prevEffective === 'boolean' && typeof prevDisabled === 'boolean') {
+    target.effectiveEnabled = prevEffective;
+    target.disabled = prevDisabled;
+  }
+  render();
+}
+
+function getFilteredMcpServers(snap: HubSnapshot): McpServerItem[] {
+  const q = uiState.mcpQuery.trim().toLowerCase();
+  return (snap.mcpServers ?? []).filter((m) => {
+    if (uiState.mcpScopeFilter !== 'all' && m.scope !== uiState.mcpScopeFilter) return false;
+    if (uiState.mcpStatusFilter === 'enabled' && !m.effectiveEnabled) return false;
+    if (uiState.mcpStatusFilter === 'disabled' && m.effectiveEnabled) return false;
+    if (!q) return true;
+    const hay = [
+      m.name,
+      m.namespacedName,
+      m.sourceLabel,
+      m.transport,
+      m.command ?? '',
+      ...(m.args ?? []),
+      m.url ?? '',
+      ...m.toolNames,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+async function openMcpDetail(id: string) {
+  uiState.mcpForm = null;
+  uiState.detail = null;
+  uiState.mcpDetailLoading = true;
+  render();
+  const res = await callServer('hub_get_mcp_detail', { id }, { lockGlobal: false });
+  uiState.mcpDetailLoading = false;
+  if (res && typeof res.name === 'string') {
+    uiState.mcpDetail = res as unknown as McpServerDetail;
+  }
+  render();
+}
+
+async function openMcpEditForm(id: string) {
+  uiState.detail = null;
+  uiState.mcpDetail = null;
+  uiState.mcpDetailLoading = true;
+  render();
+  const res = await callServer('hub_get_mcp_detail', { id }, { lockGlobal: false });
+  uiState.mcpDetailLoading = false;
+  if (!res || typeof res.name !== 'string') {
+    render();
+    return;
+  }
+  const d = res as unknown as McpServerDetail;
+  uiState.mcpForm = {
+    mode: 'edit',
+    originalName: d.name,
+    name: d.name,
+    transport: d.transport,
+    command: d.command ?? '',
+    argsText: (d.args ?? []).join('\n'),
+    url: d.url ?? '',
+    disabled: d.disabled,
+    envRows: Object.entries(d.maskedEnv ?? {}).map(([key, maskedHint]) => ({
+      key,
+      value: '',
+      preserve: true,
+      maskedHint,
+    })),
+    headerRows: Object.entries(d.maskedHeaders ?? {}).map(([key, maskedHint]) => ({
+      key,
+      value: '',
+      preserve: true,
+      maskedHint,
+    })),
+  };
+  render();
+}
+
+function openMcpCreateForm() {
+  uiState.detail = null;
+  uiState.mcpDetail = null;
+  uiState.mcpForm = {
+    mode: 'create',
+    name: '',
+    transport: 'stdio',
+    command: '',
+    argsText: '',
+    url: '',
+    disabled: false,
+    envRows: [],
+    headerRows: [],
+  };
+  render();
+}
+
+function syncMcpFormFromDom() {
+  const f = uiState.mcpForm;
+  if (!f) return;
+  const nameEl = document.getElementById('mcp-form-name') as HTMLInputElement | null;
+  const cmdEl = document.getElementById('mcp-form-command') as HTMLInputElement | null;
+  const argsEl = document.getElementById('mcp-form-args') as HTMLTextAreaElement | null;
+  const urlEl = document.getElementById('mcp-form-url') as HTMLInputElement | null;
+  const enabledEl = document.getElementById('mcp-form-enabled') as HTMLInputElement | null;
+
+  if (nameEl) f.name = nameEl.value;
+  if (cmdEl) f.command = cmdEl.value;
+  if (argsEl) f.argsText = argsEl.value;
+  if (urlEl) f.url = urlEl.value;
+  if (enabledEl) f.disabled = !enabledEl.checked;
+
+  document.querySelectorAll<HTMLInputElement>('[data-mcp-env-key]').forEach((el) => {
+    const idx = Number(el.dataset.mcpEnvKey);
+    if (f.envRows[idx]) f.envRows[idx].key = el.value;
+  });
+  document.querySelectorAll<HTMLInputElement>('[data-mcp-env-val]').forEach((el) => {
+    const idx = Number(el.dataset.mcpEnvVal);
+    if (f.envRows[idx]) {
+      f.envRows[idx].value = el.value;
+      if (el.value !== '') f.envRows[idx].preserve = false;
+    }
+  });
+  document.querySelectorAll<HTMLInputElement>('[data-mcp-hdr-key]').forEach((el) => {
+    const idx = Number(el.dataset.mcpHdrKey);
+    if (f.headerRows[idx]) f.headerRows[idx].key = el.value;
+  });
+  document.querySelectorAll<HTMLInputElement>('[data-mcp-hdr-val]').forEach((el) => {
+    const idx = Number(el.dataset.mcpHdrVal);
+    if (f.headerRows[idx]) {
+      f.headerRows[idx].value = el.value;
+      if (el.value !== '') f.headerRows[idx].preserve = false;
+    }
+  });
 }
 
 function getFilteredSkills(snap: HubSnapshot): SkillItem[] {
@@ -293,7 +491,9 @@ function renderBudgetCard(snap: HubSnapshot): string {
                       ${
                         item.toggleSkillId
                           ? `<span class="budget-detail-link" data-detail-id="${esc(item.toggleSkillId)}">${esc(item.name)}</span>`
-                          : `<span>${esc(item.name)}</span>`
+                          : key === 'mcp'
+                            ? `<span class="budget-detail-link" data-budget-mcp-name="${esc(item.name)}">${esc(item.name)}</span>`
+                            : `<span>${esc(item.name)}</span>`
                       }
                       <span class="badge">${esc(item.sourceLabel)}</span>
                       ${item.note ? `<span class="muted">${esc(item.note)}</span>` : ''}
@@ -303,9 +503,11 @@ function renderBudgetCard(snap: HubSnapshot): string {
                       ${
                         item.toggleSkillId
                           ? `<button class="btn btn-sm" data-budget-disable-skill="${esc(item.toggleSkillId)}" ${uiState.busy || uiState.pendingSkills.has(item.toggleSkillId) ? 'disabled' : ''}>关闭</button>`
-                          : item.togglePluginDir
-                            ? `<button class="btn btn-sm" data-budget-disable-plugin="${esc(item.togglePluginDir)}" ${uiState.busy || uiState.pendingPlugins.has(item.togglePluginDir) ? 'disabled' : ''}>${uiState.pendingPlugins.has(item.togglePluginDir) ? '停用中...' : '停用插件'}</button>`
-                            : ''
+                          : item.toggleMcpId
+                            ? `<button class="btn btn-sm" data-budget-disable-mcp="${esc(item.toggleMcpId)}" ${uiState.busy || uiState.pendingMcp.has(item.toggleMcpId) ? 'disabled' : ''}>${uiState.pendingMcp.has(item.toggleMcpId) ? '停用中...' : '停用 MCP'}</button>`
+                            : item.togglePluginDir
+                              ? `<button class="btn btn-sm" data-budget-disable-plugin="${esc(item.togglePluginDir)}" ${uiState.busy || uiState.pendingPlugins.has(item.togglePluginDir) ? 'disabled' : ''}>${uiState.pendingPlugins.has(item.togglePluginDir) ? '停用中...' : '停用插件'}</button>`
+                              : ''
                       }
                     </div>
                   </div>
@@ -410,7 +612,8 @@ function renderHeader(snap: HubSnapshot): string {
     </div>
 
     <div class="stats-row">
-      <span class="stat-pill">已启用 <strong>${snap.stats.enabledSkills}</strong> / ${snap.stats.totalSkills}</span>
+      <span class="stat-pill">已启用 Skills <strong>${snap.stats.enabledSkills}</strong> / ${snap.stats.totalSkills}</span>
+      <span class="stat-pill">MCP 服务 <strong>${snap.stats.enabledMcpServers ?? 0}</strong> / ${snap.stats.totalMcpServers ?? 0}（${snap.stats.totalMcpTools ?? 0} 工具）</span>
       <span class="stat-pill">中文翻译 <strong>${snap.stats.translatedSkills}</strong> / ${snap.stats.totalSkills}</span>
       ${snap.stats.errorCount > 0 ? `<span class="stat-pill danger">损坏 <strong>${snap.stats.errorCount}</strong></span>` : ''}
       ${snap.stats.warningCount > 0 ? `<span class="stat-pill warn">提醒 <strong>${snap.stats.warningCount}</strong></span>` : ''}
@@ -423,6 +626,7 @@ function renderHeader(snap: HubSnapshot): string {
       <button class="tab-btn ${uiState.tab === 'skills' ? 'active' : ''}" data-tab="skills">全部 Skills (${snap.stats.totalSkills})</button>
       <button class="tab-btn ${uiState.tab === 'presets' ? 'active' : ''}" data-tab="presets">场景预设 (${snap.presets.length})</button>
       <button class="tab-btn ${uiState.tab === 'plugins' ? 'active' : ''}" data-tab="plugins">插件管理 (${snap.plugins.length})</button>
+      <button class="tab-btn ${uiState.tab === 'mcp' ? 'active' : ''}" data-tab="mcp">MCP 管理 (${snap.mcpServers?.length ?? 0})</button>
       <button class="tab-btn ${uiState.tab === 'sources' ? 'active' : ''}" data-tab="sources">来源与体检 (${snap.doctor.conflicts.length})</button>
     </div>
   `;
@@ -741,6 +945,314 @@ function renderSourcesTab(snap: HubSnapshot): string {
   `;
 }
 
+function renderMcpTab(snap: HubSnapshot): string {
+  const all = snap.mcpServers ?? [];
+  const filtered = getFilteredMcpServers(snap);
+  const globalCount = all.filter((m) => m.scope === 'global').length;
+  const pluginCount = all.filter((m) => m.scope === 'plugin').length;
+  const enabledCount = all.filter((m) => m.effectiveEnabled).length;
+  const disabledCount = all.length - enabledCount;
+
+  const cards = filtered
+    .map((m) => {
+      const isPending = uiState.pendingMcp.has(m.id);
+      const endpoint =
+        m.transport === 'http'
+          ? m.url || '(未填写 URL)'
+          : [m.command || '', ...(m.args ?? [])].filter(Boolean).join(' ') || '(未填写命令)';
+      const statusBadge = m.effectiveEnabled
+        ? '<span class="badge ok">已启用</span>'
+        : m.scope === 'plugin' && m.pluginDisabled
+          ? '<span class="badge">所属插件已停用</span>'
+          : '<span class="badge">已停用</span>';
+      const previewTools = m.toolNames.slice(0, 6);
+      const extraTools = m.toolNames.length - previewTools.length;
+      const isConfirmingDel = uiState.confirmDeleteMcp === m.id;
+
+      return `
+        <div class="skill-card ${m.effectiveEnabled ? 'enabled' : ''}">
+          <div class="skill-head">
+            <div class="skill-title-wrap" data-mcp-detail="${esc(m.id)}">
+              <div class="skill-zh-title">${esc(m.name)}</div>
+              <div class="skill-id-line">
+                <span>${esc(m.namespacedName)}</span>
+                <span>·</span>
+                <span>${esc(m.sourceLabel)}</span>
+              </div>
+            </div>
+            <label class="switch" title="${
+              !m.canToggle
+                ? '不能在 Hub 内关闭 skills-hub 自身'
+                : m.scope === 'plugin'
+                  ? `切换所属插件 (${m.pluginDir}) 开关`
+                  : '启用 / 停用该 MCP 服务'
+            }">
+              <input type="checkbox" data-toggle-mcp="${esc(m.id)}" ${m.effectiveEnabled ? 'checked' : ''} ${
+                uiState.busy || isPending || !m.canToggle ? 'disabled' : ''
+              } />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="badge-row">
+            ${statusBadge}
+            ${isPending ? '<span class="pending-pill">切换中...</span>' : ''}
+            <span class="badge ${m.scope === 'global' ? 'opus' : ''}">${m.scope === 'global' ? '全局' : '插件'}</span>
+            <span class="badge">${m.transport === 'http' ? 'HTTP' : 'Stdio'}</span>
+            <span class="badge">${m.hasCache ? `${m.toolCount} 个工具` : '未缓存 Schema'}</span>
+            ${m.hasSecrets ? `<span class="badge">变量/头: ${m.envKeys.length + m.headerKeys.length}</span>` : ''}
+          </div>
+
+          <div class="mcp-endpoint" title="${esc(endpoint)}">${esc(endpoint)}</div>
+
+          ${
+            previewTools.length > 0
+              ? `<div class="mcp-tool-chips">
+                  ${previewTools.map((t) => `<span class="mcp-tool-chip">${esc(t)}</span>`).join('')}
+                  ${extraTools > 0 ? `<span class="mcp-tool-chip">+${extraTools}</span>` : ''}
+                </div>`
+              : ''
+          }
+
+          <div class="skill-foot">
+            <span>${m.effectiveEnabled ? `约 ${m.estimatedTokens.toLocaleString()} tokens` : '未加载（0 tokens）'}</span>
+            <div style="display:flex;gap:5px;align-items:center;">
+              <button class="btn btn-sm" data-mcp-detail="${esc(m.id)}">详情${m.toolCount ? ` (${m.toolCount})` : ''}</button>
+              ${
+                m.canEdit
+                  ? `<button class="btn btn-sm" data-mcp-edit="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>编辑</button>`
+                  : ''
+              }
+              ${
+                m.canDelete
+                  ? isConfirmingDel
+                    ? `<button class="btn btn-sm btn-danger" data-mcp-confirm-del="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>确认删除</button>
+                       <button class="btn btn-sm" data-mcp-cancel-del="${esc(m.id)}">取消</button>`
+                    : `<button class="btn btn-sm btn-danger" data-mcp-ask-del="${esc(m.id)}" ${uiState.busy ? 'disabled' : ''}>删除</button>`
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="section-stack">
+      <div class="banner info">
+        全局 MCP 读写自 <code>~/.gemini/config/mcp_config.json</code>（与 <code>agy mcp</code> 完全互通，支持启停、增改、删除与密钥脱敏保留）；插件提供的 MCP 随所属插件整体启停。变更将在下一轮对话或重连 MCP 后生效。
+      </div>
+
+      <div class="controls-panel" style="margin-top:0;">
+        <div class="search-row">
+          <div class="search-wrap">
+            <input id="mcp-search-input" class="input" type="search" placeholder="搜索 MCP 服务名、命令、URL 或工具名（如：chrome / click / http）..." value="${esc(uiState.mcpQuery)}" />
+          </div>
+          <button class="btn btn-primary" id="btn-new-mcp" ${uiState.busy ? 'disabled' : ''}>+ 添加全局 MCP</button>
+        </div>
+        <div class="chip-row">
+          <button class="chip ${uiState.mcpScopeFilter === 'all' ? 'active' : ''}" data-mcp-scope="all">全部来源 (${all.length})</button>
+          <button class="chip ${uiState.mcpScopeFilter === 'global' ? 'active' : ''}" data-mcp-scope="global">全局配置 (${globalCount})</button>
+          <button class="chip ${uiState.mcpScopeFilter === 'plugin' ? 'active' : ''}" data-mcp-scope="plugin">插件提供 (${pluginCount})</button>
+          <span style="width:8px;"></span>
+          <button class="chip ${uiState.mcpStatusFilter === 'all' ? 'active' : ''}" data-mcp-status="all">全部状态</button>
+          <button class="chip ${uiState.mcpStatusFilter === 'enabled' ? 'active' : ''}" data-mcp-status="enabled">已启用 (${enabledCount})</button>
+          <button class="chip ${uiState.mcpStatusFilter === 'disabled' ? 'active' : ''}" data-mcp-status="disabled">已停用 (${disabledCount})</button>
+        </div>
+      </div>
+
+      ${
+        filtered.length === 0
+          ? `<div class="panel-card">没有匹配的 MCP 服务，请调整筛选条件或点击右上角“+ 添加全局 MCP”。</div>`
+          : `<div class="skill-list" style="margin-top:0;">${cards}</div>`
+      }
+    </div>
+  `;
+}
+
+function renderMcpDrawer(): string {
+  if (uiState.mcpDetailLoading) {
+    return `
+      <div class="drawer-backdrop" id="drawer-backdrop">
+        <div class="drawer"><div class="loading-state">正在读取 MCP 服务详情与工具列表...</div></div>
+      </div>
+    `;
+  }
+  const d = uiState.mcpDetail;
+  if (!d) return '';
+
+  const envEntries = Object.entries(d.maskedEnv ?? {});
+  const hdrEntries = Object.entries(d.maskedHeaders ?? {});
+  const endpoint =
+    d.transport === 'http'
+      ? d.url || ''
+      : [d.command || '', ...(d.args ?? [])].filter(Boolean).join(' ');
+
+  return `
+    <div class="drawer-backdrop" id="drawer-backdrop">
+      <div class="drawer">
+        <div class="drawer-head">
+          <div>
+            <div style="font-size:15px;font-weight:650;">${esc(d.name)}</div>
+            <div class="mono muted" style="font-size:11.5px;">${esc(d.namespacedName)} · ${esc(d.sourceLabel)}</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            ${d.canEdit ? `<button class="btn btn-sm btn-primary" id="btn-drawer-edit-mcp" data-id="${esc(d.id)}">编辑配置</button>` : ''}
+            <button class="btn btn-sm" id="btn-close-drawer">关闭</button>
+          </div>
+        </div>
+
+        <div class="badge-row">
+          <span class="badge ${d.effectiveEnabled ? 'ok' : ''}">${d.effectiveEnabled ? '已启用' : '已停用'}</span>
+          <span class="badge ${d.scope === 'global' ? 'opus' : ''}">${d.scope === 'global' ? '全局配置' : `插件 ${d.pluginName || d.pluginDir}`}</span>
+          <span class="badge">${d.transport === 'http' ? 'Streamable HTTP' : 'Stdio'}</span>
+          <span class="badge">${d.hasCache ? `${d.tools.length} 个已缓存工具` : '尚未缓存 Schema'}</span>
+          <span class="badge">约 ${d.estimatedTokens.toLocaleString()} tokens</span>
+        </div>
+
+        <div class="panel-card">
+          <h3>连接配置</h3>
+          <div class="muted" style="font-size:11px;margin-bottom:4px;">配置文件：<span class="mono">${esc(d.configPath)}</span></div>
+          <div class="code-box" style="max-height:110px;">${esc(endpoint || '(空)')}</div>
+          ${
+            envEntries.length > 0
+              ? `<div style="margin-top:8px;">
+                   <div class="muted" style="font-size:11.5px;margin-bottom:4px;">环境变量（已脱敏）：</div>
+                   <div class="code-box" style="max-height:110px;">${esc(envEntries.map(([k, v]) => `${k}=${v}`).join('\n'))}</div>
+                 </div>`
+              : ''
+          }
+          ${
+            hdrEntries.length > 0
+              ? `<div style="margin-top:8px;">
+                   <div class="muted" style="font-size:11.5px;margin-bottom:4px;">HTTP Headers（已脱敏）：</div>
+                   <div class="code-box" style="max-height:110px;">${esc(hdrEntries.map(([k, v]) => `${k}: ${v}`).join('\n'))}</div>
+                 </div>`
+              : ''
+          }
+        </div>
+
+        ${
+          d.instructions
+            ? `<div class="panel-card">
+                 <h3>Server Instructions</h3>
+                 <div class="code-box" style="max-height:160px;">${esc(d.instructions)}</div>
+               </div>`
+            : ''
+        }
+
+        <div class="panel-card">
+          <h3>已缓存工具定义 (${d.tools.length})</h3>
+          ${
+            d.tools.length === 0
+              ? `<div class="muted" style="font-size:12px;">暂无本地工具 Schema 缓存（目录：${esc(d.cacheDir || '未生成')}）。当 AGY 连接过该服务后会自动缓存各工具 JSON 定义。</div>`
+              : `<div class="mcp-tools-list">
+                   ${d.tools
+                     .map(
+                       (t) => `
+                     <div class="mcp-tool-row">
+                       <div class="mcp-tool-name">${esc(t.name)}</div>
+                       ${t.description ? `<div class="mcp-tool-desc">${esc(t.description)}</div>` : ''}
+                     </div>
+                   `
+                     )
+                     .join('')}
+                 </div>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderMcpFormDrawer(): string {
+  const f = uiState.mcpForm;
+  if (!f) return '';
+  const isEdit = f.mode === 'edit';
+
+  return `
+    <div class="drawer-backdrop" id="drawer-backdrop">
+      <div class="drawer">
+        <div class="drawer-head">
+          <div>
+            <div style="font-size:15px;font-weight:650;">${isEdit ? `编辑全局 MCP：${esc(f.originalName)}` : '添加全局 MCP 服务'}</div>
+            <div class="muted" style="font-size:11.5px;">写入 ~/.gemini/config/mcp_config.json，保留其余服务与首次 .bak 备份</div>
+          </div>
+          <button class="btn btn-sm" id="btn-close-drawer">关闭</button>
+        </div>
+
+        <div class="panel-card">
+          <div class="form-grid">
+            <label>服务名称（仅支持字母、数字、点、下划线、短横线）</label>
+            <input id="mcp-form-name" class="input mono" value="${esc(f.name)}" placeholder="例如：chrome-devtools 或 my-api" />
+
+            <label>传输方式</label>
+            <div class="segmented" style="align-self:flex-start;">
+              <button type="button" data-mcp-form-transport="stdio" class="${f.transport === 'stdio' ? 'active' : ''}">Stdio 本地命令</button>
+              <button type="button" data-mcp-form-transport="http" class="${f.transport === 'http' ? 'active' : ''}">Streamable HTTP</button>
+            </div>
+
+            ${
+              f.transport === 'stdio'
+                ? `
+                  <label>可执行命令 (command)</label>
+                  <input id="mcp-form-command" class="input mono" value="${esc(f.command)}" placeholder="例如：npx 或 /opt/homebrew/bin/node" />
+                  <label>命令参数 args（每行一个参数，支持含空格路径）</label>
+                  <textarea id="mcp-form-args" class="textarea mono" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;/path/to/dir">${esc(f.argsText)}</textarea>
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+                    <label style="margin:0;">环境变量 (env)</label>
+                    <button type="button" class="btn btn-sm" id="btn-mcp-add-env">+ 添加环境变量</button>
+                  </div>
+                  ${f.envRows
+                    .map(
+                      (row, idx) => `
+                    <div class="kv-row">
+                      <input class="input mono kv-key" data-mcp-env-key="${idx}" value="${esc(row.key)}" placeholder="KEY" />
+                      <input class="input mono kv-val" data-mcp-env-val="${idx}" value="${esc(row.value)}" placeholder="${row.preserve ? `已设置 (${esc(row.maskedHint || '••••')})，留空保留原值` : 'VALUE'}" />
+                      <button type="button" class="btn btn-sm btn-danger" data-mcp-del-env="${idx}">×</button>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                `
+                : `
+                  <label>服务端点 URL（必须为 http:// 或 https://）</label>
+                  <input id="mcp-form-url" class="input mono" value="${esc(f.url)}" placeholder="https://example.com/mcp" />
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+                    <label style="margin:0;">HTTP 请求头 (headers)</label>
+                    <button type="button" class="btn btn-sm" id="btn-mcp-add-hdr">+ 添加请求头</button>
+                  </div>
+                  ${f.headerRows
+                    .map(
+                      (row, idx) => `
+                    <div class="kv-row">
+                      <input class="input mono kv-key" data-mcp-hdr-key="${idx}" value="${esc(row.key)}" placeholder="Authorization" />
+                      <input class="input mono kv-val" data-mcp-hdr-val="${idx}" value="${esc(row.value)}" placeholder="${row.preserve ? `已设置 (${esc(row.maskedHint || '••••')})，留空保留原值` : 'Bearer ...'}" />
+                      <button type="button" class="btn btn-sm btn-danger" data-mcp-del-hdr="${idx}">×</button>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                `
+            }
+
+            <label style="display:flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer;">
+              <input type="checkbox" id="mcp-form-enabled" ${!f.disabled ? 'checked' : ''} />
+              <span>保存后立即设为启用状态（disabled: false）</span>
+            </label>
+
+            <div style="display:flex;gap:8px;margin-top:8px;">
+              <button type="button" class="btn btn-primary" id="btn-mcp-save" ${uiState.busy ? 'disabled' : ''}>${isEdit ? '保存修改' : '添加并保存'}</button>
+              <button type="button" class="btn" id="btn-mcp-cancel">取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderDrawer(): string {
   if (!uiState.detail && !uiState.detailLoading) return '';
   if (uiState.detailLoading) {
@@ -824,6 +1336,9 @@ function render() {
     case 'plugins':
       body = renderPluginsTab(snap);
       break;
+    case 'mcp':
+      body = renderMcpTab(snap);
+      break;
     case 'sources':
       body = renderSourcesTab(snap);
       break;
@@ -833,6 +1348,8 @@ function render() {
     ${renderHeader(snap)}
     ${body}
     ${renderDrawer()}
+    ${renderMcpDrawer()}
+    ${renderMcpFormDrawer()}
     ${uiState.toast ? `<div class="toast ${uiState.toast.isError ? 'error' : ''}">${esc(uiState.toast.text)}</div>` : ''}
   `;
 
@@ -894,6 +1411,23 @@ function bindEvents(snap: HubSnapshot) {
     };
   });
 
+  document.querySelectorAll<HTMLButtonElement>('[data-budget-disable-mcp]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.budgetDisableMcp!;
+      void toggleMcpOptimistic(id, false);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-budget-mcp-name]').forEach((el) => {
+    el.onclick = () => {
+      const name = el.dataset.budgetMcpName!;
+      const match = snap.mcpServers?.find((m) => m.namespacedName === name || m.name === name);
+      if (match) {
+        void openMcpDetail(match.id);
+      }
+    };
+  });
+
   const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
   if (searchInput) {
     searchInput.oninput = () => {
@@ -941,6 +1475,8 @@ function bindEvents(snap: HubSnapshot) {
   document.querySelectorAll<HTMLElement>('[data-detail-id]').forEach((el) => {
     el.onclick = async () => {
       const id = el.dataset.detailId!;
+      uiState.mcpDetail = null;
+      uiState.mcpForm = null;
       uiState.detailLoading = true;
       render();
       const res = await callServer('hub_get_skill_detail', { id });
@@ -1033,6 +1569,169 @@ function bindEvents(snap: HubSnapshot) {
     };
   });
 
+  // MCP Tab Events
+  const mcpSearchInput = document.getElementById('mcp-search-input') as HTMLInputElement | null;
+  if (mcpSearchInput) {
+    mcpSearchInput.oninput = () => {
+      const pos = mcpSearchInput.selectionStart ?? mcpSearchInput.value.length;
+      uiState.mcpQuery = mcpSearchInput.value;
+      render();
+      const again = document.getElementById('mcp-search-input') as HTMLInputElement | null;
+      if (again) {
+        again.focus();
+        again.setSelectionRange(pos, pos);
+      }
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-scope]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.mcpScopeFilter = (btn.dataset.mcpScope as McpScopeFilter) || 'all';
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-status]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.mcpStatusFilter = (btn.dataset.mcpStatus as McpStatusFilter) || 'all';
+      render();
+    };
+  });
+
+  const newMcpBtn = document.getElementById('btn-new-mcp');
+  if (newMcpBtn) {
+    newMcpBtn.onclick = () => openMcpCreateForm();
+  }
+
+  document.querySelectorAll<HTMLInputElement>('[data-toggle-mcp]').forEach((input) => {
+    input.onchange = () => {
+      void toggleMcpOptimistic(input.dataset.toggleMcp!, input.checked);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-mcp-detail]').forEach((el) => {
+    el.onclick = () => void openMcpDetail(el.dataset.mcpDetail!);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-edit]').forEach((btn) => {
+    btn.onclick = () => void openMcpEditForm(btn.dataset.mcpEdit!);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-ask-del]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.confirmDeleteMcp = btn.dataset.mcpAskDel!;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-cancel-del]').forEach((btn) => {
+    btn.onclick = () => {
+      uiState.confirmDeleteMcp = null;
+      render();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-confirm-del]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.mcpConfirmDel!;
+      uiState.confirmDeleteMcp = null;
+      const res = await callServer('hub_remove_mcp', { id });
+      if (res) showToast('已删除全局 MCP 服务');
+    };
+  });
+
+  const drawerEditMcpBtn = document.getElementById('btn-drawer-edit-mcp');
+  if (drawerEditMcpBtn) {
+    drawerEditMcpBtn.onclick = () => void openMcpEditForm(drawerEditMcpBtn.dataset.id!);
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-form-transport]').forEach((btn) => {
+    btn.onclick = () => {
+      syncMcpFormFromDom();
+      if (uiState.mcpForm) {
+        uiState.mcpForm.transport = btn.dataset.mcpFormTransport as McpTransport;
+        render();
+      }
+    };
+  });
+
+  const addEnvBtn = document.getElementById('btn-mcp-add-env');
+  if (addEnvBtn) {
+    addEnvBtn.onclick = () => {
+      syncMcpFormFromDom();
+      uiState.mcpForm?.envRows.push({ key: '', value: '' });
+      render();
+    };
+  }
+
+  const addHdrBtn = document.getElementById('btn-mcp-add-hdr');
+  if (addHdrBtn) {
+    addHdrBtn.onclick = () => {
+      syncMcpFormFromDom();
+      uiState.mcpForm?.headerRows.push({ key: '', value: '' });
+      render();
+    };
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-del-env]').forEach((btn) => {
+    btn.onclick = () => {
+      syncMcpFormFromDom();
+      const idx = Number(btn.dataset.mcpDelEnv);
+      if (uiState.mcpForm) {
+        uiState.mcpForm.envRows.splice(idx, 1);
+        render();
+      }
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-mcp-del-hdr]').forEach((btn) => {
+    btn.onclick = () => {
+      syncMcpFormFromDom();
+      const idx = Number(btn.dataset.mcpDelHdr);
+      if (uiState.mcpForm) {
+        uiState.mcpForm.headerRows.splice(idx, 1);
+        render();
+      }
+    };
+  });
+
+  const saveMcpBtn = document.getElementById('btn-mcp-save');
+  if (saveMcpBtn) {
+    saveMcpBtn.onclick = async () => {
+      syncMcpFormFromDom();
+      const f = uiState.mcpForm;
+      if (!f) return;
+      const args = f.argsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await callServer('hub_save_mcp', {
+        originalName: f.mode === 'edit' ? f.originalName : undefined,
+        name: f.name,
+        transport: f.transport,
+        command: f.transport === 'stdio' ? f.command : undefined,
+        args: f.transport === 'stdio' ? args : undefined,
+        url: f.transport === 'http' ? f.url : undefined,
+        envEntries: f.transport === 'stdio' ? f.envRows.map((r) => ({ key: r.key, value: r.value, preserve: r.preserve })) : undefined,
+        headerEntries: f.transport === 'http' ? f.headerRows.map((r) => ({ key: r.key, value: r.value, preserve: r.preserve })) : undefined,
+        disabled: f.disabled,
+      });
+      if (res) {
+        uiState.mcpForm = null;
+        showToast(f.mode === 'edit' ? '全局 MCP 配置已更新' : '全局 MCP 服务已添加');
+        render();
+      }
+    };
+  }
+
+  const cancelMcpBtn = document.getElementById('btn-mcp-cancel');
+  if (cancelMcpBtn) {
+    cancelMcpBtn.onclick = () => {
+      uiState.mcpForm = null;
+      render();
+    };
+  }
+
   document.querySelectorAll<HTMLButtonElement>('[data-sync-source]').forEach((btn) => {
     btn.onclick = () =>
       void callServer('hub_manage_source', {
@@ -1073,6 +1772,8 @@ function bindEvents(snap: HubSnapshot) {
     backdrop.onclick = (e) => {
       if (e.target === backdrop) {
         uiState.detail = null;
+        uiState.mcpDetail = null;
+        uiState.mcpForm = null;
         render();
       }
     };
@@ -1082,6 +1783,8 @@ function bindEvents(snap: HubSnapshot) {
   if (closeDrawerBtn) {
     closeDrawerBtn.onclick = () => {
       uiState.detail = null;
+      uiState.mcpDetail = null;
+      uiState.mcpForm = null;
       render();
     };
   }

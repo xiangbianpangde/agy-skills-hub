@@ -134,6 +134,76 @@ export interface SourceStatus extends SourceConfig {
   gitRemote?: string;
 }
 
+export type McpTransport = 'stdio' | 'http';
+export type McpScope = 'global' | 'plugin';
+
+export interface McpServerItem {
+  /** Unique key: `global:${name}` or `plugin:${pluginDir}:${name}` */
+  id: string;
+  name: string;
+  /** Namespaced key matching ~/.gemini/antigravity/mcp/<namespacedName> */
+  namespacedName: string;
+  scope: McpScope;
+  sourceLabel: string;
+  configPath: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  envKeys: string[];
+  headerKeys: string[];
+  hasSecrets: boolean;
+  /** Raw `disabled` flag inside mcp_config.json */
+  disabled: boolean;
+  /** Effective state: global=!disabled, plugin=!pluginDisabled && !disabled */
+  effectiveEnabled: boolean;
+  pluginDir?: string;
+  pluginName?: string;
+  pluginDisabled?: boolean;
+  canToggle: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  toolCount: number;
+  toolNames: string[];
+  hasInstructions: boolean;
+  hasCache: boolean;
+  estimatedTokens: number;
+  cacheDir?: string;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+}
+
+export interface McpServerDetail extends McpServerItem {
+  tools: McpToolInfo[];
+  instructions: string;
+  maskedEnv: Record<string, string>;
+  maskedHeaders: Record<string, string>;
+}
+
+export interface McpKeyValueEntry {
+  key: string;
+  value: string;
+  /** When true on update, keeps existing value for this key from mcp_config.json */
+  preserve?: boolean;
+}
+
+export interface SaveMcpInput {
+  originalName?: string;
+  name: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  envEntries?: McpKeyValueEntry[];
+  headerEntries?: McpKeyValueEntry[];
+  disabled?: boolean;
+}
+
 export type BudgetCategoryKey = 'rules' | 'skills' | 'agents' | 'mcp';
 
 export interface BudgetItem {
@@ -147,6 +217,8 @@ export interface BudgetItem {
   toggleSkillId?: string;
   /** Non-empty when item belongs to a toggleable plugin. */
   togglePluginDir?: string;
+  /** Non-empty when item is a toggleable global MCP server. */
+  toggleMcpId?: string;
   note?: string;
 }
 
@@ -179,6 +251,7 @@ export interface HubSnapshot {
   skills: SkillItem[];
   presets: Preset[];
   plugins: PluginSummary[];
+  mcpServers: McpServerItem[];
   doctor: DoctorReport;
   budget: TokenBudgetReport;
   stats: {
@@ -189,6 +262,9 @@ export interface HubSnapshot {
     totalEstimatedTokens: number;
     warningCount: number;
     errorCount: number;
+    totalMcpServers: number;
+    enabledMcpServers: number;
+    totalMcpTools: number;
   };
 }
 
